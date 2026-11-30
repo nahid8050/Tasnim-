@@ -1210,6 +1210,7 @@ def main_keyboard(user_id):
             make_reply_btn("🏆 LEADERBOARD",    emoji_id="5228875876879318811", style="danger")
         ],
         [
+            make_reply_btn("📊 LIVE TRAFFIC",   style="primary"),
             make_reply_btn("💬 SUPPORT",        emoji_id="5267294466716244344", style="danger")
         ],
     ]
@@ -1529,21 +1530,13 @@ async def leaderboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     stats_data = load_stats()
-    today_midnight = get_date_reset_time()
     user_data_all = load_data(USER_DATA_FILE)
 
     user_today_counts = []
 
     for uid_str, user_stats in stats_data.items():
         otps_received = user_stats.get("otps_received", [])
-        today_count = 0
-        for ts in otps_received:
-            try:
-                dt = datetime.fromisoformat(ts)
-                if dt >= today_midnight:
-                    today_count += 1
-            except:
-                continue
+        today_count = len(otps_received)          # ALL-TIME total, no daily reset
         if today_count > 0:
             name = user_data_all.get(uid_str, {}).get("full_name")
             if not name:
@@ -1559,11 +1552,11 @@ async def leaderboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         msg = (
             "<b>🏆 TOP 10 OTP LEADERBOARD 🏆</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n\n"
-            "❌ আজ পর্যন্ত কেউ OTP পায়নি।\n"
+            "❌ এখনো কেউ OTP পায়নি।\n"
         )
     else:
         msg = (
-            "<b>🏆 TOP 10 OTP RECEIVERS (TODAY) 🏆</b>\n"
+            "<b>🏆 TOP 10 OTP RECEIVERS (ALL TIME) 🏆</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n\n"
         )
         for idx, (uid_str, count, name) in enumerate(top10, 1):
@@ -1578,7 +1571,7 @@ async def leaderboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE
             msg += f"{medal} <b>{name}</b>\n   🔑 <code>{count}</code> OTPs\n\n"
         msg += (
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "📊 <i>প্রতিদিন রাত ১২টায় রিসেট হয়</i>"
+            "📊 <i>এটি অল-টাইম লিডারবোর্ড, কখনো রিসেট হয় না</i>"
         )
 
     await update.message.reply_text(msg, parse_mode="HTML", reply_markup=main_keyboard(uid))
@@ -1981,6 +1974,55 @@ def build_feed_card_raw(it, num, otp_code, full_sms, settings):
          {"text": " NUMBER", "url": panel_url, "icon_custom_emoji_id": "4943094697238201446", "style": "primary"}]]}
     return service, text, kb
 
+# ==================== LIVE TRAFFIC (last 5 minutes) ====================
+TRAFFIC_WINDOW = 300            # seconds
+_traffic = []                   # [(timestamp, service, range, flag, country)]
+
+def traffic_record(it, num, full_sms):
+    """Remember one OTP hit (called by the OTP feed for every NEW hit)."""
+    try:
+        raw_srv = (it.get("sid") or it.get("service") or it.get("app") or
+                   it.get("application") or it.get("service_name") or "")
+        service = get_clean_app_name(str(raw_srv)) if raw_srv else detect_service(full_sms).title()
+        flag, cname = get_country_info(num or "")
+        now = time.time()
+        _traffic.append((now, service, _feed_range(it, num or ""), flag, cname))
+        while _traffic and (now - _traffic[0][0] > 3600 or len(_traffic) > 5000):
+            _traffic.pop(0)
+    except Exception as e:
+        print(f"traffic_record error: {e}")
+
+def build_live_traffic_text():
+    cutoff = time.time() - TRAFFIC_WINDOW
+    rows = [t for t in _traffic if t[0] >= cutoff]
+    now_bd = datetime.utcnow() + timedelta(hours=6)
+    stamp = f"\n\n\u23f0 <i>{now_bd.strftime('%I:%M:%S %p')}</i>"
+    head = "\U0001f4ca <b>Live Traffic (Last 5 Minutes)</b>\n\n"
+    if not rows:
+        return head + "<blockquote>এই মুহূর্তে কোনো ট্র্যাফিক নেই।</blockquote>" + stamp
+    counts = {}
+    for _, svc, rng, flag, cname in rows:
+        k = (svc, rng, flag, cname)
+        counts[k] = counts.get(k, 0) + 1
+    total = len(rows)
+    top = sorted(counts.items(), key=lambda x: x[1], reverse=True)[:10]
+    lines = []
+    for (svc, rng, flag, cname), c in top:
+        icon = f'<tg-emoji emoji-id="{get_app_emoji_id(svc)}">{app_button_emoji(svc) or "📞"}</tg-emoji>'
+        lines.append(f"{icon} {html.escape(svc)} | {get_country_tg_flag(flag)} {html.escape(cname)} "
+                     f"{html.escape(rng)} | {c * 100 / total:.1f}%")
+    return head + "<blockquote>" + "\n".join(lines) + "</blockquote>" + stamp
+
+def live_traffic_keyboard():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Refresh", callback_data="live_traffic_refresh", style="success")]])
+
+async def live_traffic_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if is_user_banned(uid):
+        await update.message.reply_text("🚫 YOU ARE BANNED 🚫", reply_markup=main_keyboard(uid))
+        return
+    await update.message.reply_text(build_live_traffic_text(), parse_mode="HTML", reply_markup=live_traffic_keyboard())
+
 _feed = {"first": True, "last_log": 0.0, "last_ok": 0.0}
 
 def _feed_log(msg, every=60):
@@ -2094,6 +2136,8 @@ async def feed_cycle(app=None):
         if key in seen: continue
         seen[key] = 1
         fresh.append((it, num, otp_code, full_sms))
+        if not _feed["first"]:
+            traffic_record(it, num, full_sms)
 
     if _feed["first"]:                       # first start: remember what exists, do not flood the group with old OTPs
         _feed["first"] = False
@@ -3336,6 +3380,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.user_data.get("mode") == "search_otp":
         context.user_data["mode"] = None
         await request_queue.put({'type': 'search_otp', 'update': update, 'context': context, 'target_num': normalize_number(text)})
+        return
+
+    # LIVE TRAFFIC
+    if text == "📊 LIVE TRAFFIC":
+        await live_traffic_command(update, context)
         return
 
     # GET 2FA
@@ -4649,6 +4698,13 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg = f'╭━━━〔 📞 <b>𝗦𝗘𝗟𝗘𝗖𝗧 𝗔𝗣𝗣</b> 〕━━━╮\n<blockquote>Select an app to get numbers</blockquote>'
         await query.message.edit_text(msg, parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(all_rows))
+        return
+
+    if data == "live_traffic_refresh":
+        try:
+            await query.message.edit_text(build_live_traffic_text(), parse_mode="HTML", reply_markup=live_traffic_keyboard())
+        except Exception:
+            pass
         return
 
     if data == "same_range":
