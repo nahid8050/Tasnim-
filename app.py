@@ -336,13 +336,19 @@ def get_numbers_per_request():
         n = 1
     return max(1, min(10, n))
 
-def number_card_keyboard():
-    # 3 ধরনের কালার এবং ইমোজি যোগ করা হয়েছে
-    return InlineKeyboardMarkup([
+def number_card_keyboard(numbers=None):
+    # numbers: list of full numbers -> one blue (primary) tap-to-copy button per number, on top
+    rows = []
+    for n in (numbers or []):
+        n = str(n).replace("+", "").strip()
+        if n:
+            rows.append([_copy_btn(f"📱 +{n}", n)])      # _copy_btn = blue (style primary) + copy_text
+    rows += [
         [InlineKeyboardButton("🔄 SAME RANGE", callback_data="same_range", style="primary")],
         [InlineKeyboardButton("📢 OTP GROUP", url=(load_settings().get("otp_group_url") or CONFIG_OTP_GROUP_LINK), style="success")],
         [InlineKeyboardButton("🔙 BACK", callback_data="back_services", style="danger")],
-    ])
+    ]
+    return InlineKeyboardMarkup(rows)
 
 def _unset(v):
     """True for empty values and for the YOUR_... placeholders."""
@@ -1030,6 +1036,71 @@ def get_country_info(number):
             return country_map[prefix]
 
     return ("🌍", "Unknown")
+
+# ==================== COUNTRY SHORT CODE MAP ====================
+COUNTRY_SHORT_CODES = {
+    "Cameroon": "CM", "Ivory Coast": "CI", "Madagascar": "MG", "Romania": "RO",
+    "Egypt": "EG", "South Africa": "ZA", "Nigeria": "NG", "Kenya": "KE",
+    "Ghana": "GH", "Morocco": "MA", "Algeria": "DZ", "Tunisia": "TN",
+    "Libya": "LY", "Sudan": "SD", "Ethiopia": "ET", "Somalia": "SO",
+    "Djibouti": "DJ", "Tanzania": "TZ", "Uganda": "UG", "Burundi": "BI",
+    "Mozambique": "MZ", "Zambia": "ZM", "Zimbabwe": "ZW", "Namibia": "NA",
+    "Malawi": "MW", "Lesotho": "LS", "Botswana": "BW", "Swaziland": "SZ",
+    "Comoros": "KM", "Gambia": "GM", "Senegal": "SN", "Mauritania": "MR",
+    "Mali": "ML", "Guinea": "GN", "Burkina Faso": "BF", "Niger": "NE",
+    "Togo": "TG", "Benin": "BJ", "Mauritius": "MU", "Liberia": "LR",
+    "Sierra Leone": "SL", "Chad": "TD", "Central African Republic": "CF",
+    "Cape Verde": "CV", "Sao Tome and Principe": "ST",
+    "Equatorial Guinea": "GQ", "Gabon": "GA", "Congo": "CG", "DR Congo": "CD",
+    "Angola": "AO", "Guinea-Bissau": "GW", "Saint Helena": "SH",
+    "Seychelles": "SC", "Rwanda": "RW", "Eritrea": "ER",
+    "United Kingdom": "GB", "France": "FR", "Germany": "DE", "Italy": "IT",
+    "Spain": "ES", "Netherlands": "NL", "Belgium": "BE", "Switzerland": "CH",
+    "Austria": "AT", "Sweden": "SE", "Norway": "NO", "Denmark": "DK",
+    "Finland": "FI", "Portugal": "PT", "Ireland": "IE", "Hungary": "HU",
+    "Poland": "PL", "Ukraine": "UA", "Lithuania": "LT", "Latvia": "LV",
+    "Estonia": "EE", "Moldova": "MD", "Armenia": "AM", "Belarus": "BY",
+    "Andorra": "AD", "Monaco": "MC", "Serbia": "RS", "Montenegro": "ME",
+    "Croatia": "HR", "Slovenia": "SI", "Bosnia and Herzegovina": "BA",
+    "North Macedonia": "MK", "Gibraltar": "GI", "Luxembourg": "LU",
+    "Iceland": "IS", "Albania": "AL", "Malta": "MT", "Cyprus": "CY",
+    "Bulgaria": "BG", "Slovakia": "SK", "Czech Republic": "CZ",
+    "Faroe Islands": "FO", "Greenland": "GL", "United States": "US",
+    "Russia": "RU", "India": "IN", "Pakistan": "PK", "Bangladesh": "BD",
+    "China": "CN", "Japan": "JP", "South Korea": "KR", "Vietnam": "VN",
+    "Thailand": "TH", "Indonesia": "ID", "Malaysia": "MY", "Singapore": "SG",
+    "Philippines": "PH", "Myanmar": "MM", "Sri Lanka": "LK", "Nepal": "NP",
+    "Afghanistan": "AF", "Iran": "IR", "Turkey": "TR", "Iraq": "IQ",
+    "Syria": "SY", "Lebanon": "LB", "Jordan": "JO", "Kuwait": "KW",
+    "Saudi Arabia": "SA", "Yemen": "YE", "Oman": "OM",
+    "United Arab Emirates": "AE", "Israel": "IL", "Bahrain": "BH",
+    "Qatar": "QA", "Azerbaijan": "AZ", "Georgia": "GE", "Kyrgyzstan": "KG",
+    "Tajikistan": "TJ", "Turkmenistan": "TM", "Uzbekistan": "UZ",
+    "Cambodia": "KH", "Laos": "LA", "Mongolia": "MN", "North Korea": "KP",
+    "Brazil": "BR", "Mexico": "MX", "Argentina": "AR", "Colombia": "CO",
+    "Peru": "PE", "Venezuela": "VE", "Chile": "CL", "Ecuador": "EC",
+    "Bolivia": "BO", "Paraguay": "PY", "Uruguay": "UY", "Guatemala": "GT",
+    "El Salvador": "SV", "Honduras": "HN", "Costa Rica": "CR",
+    "Panama": "PA", "Haiti": "HT", "Belize": "BZ", "Australia": "AU",
+    "New Zealand": "NZ", "Papua New Guinea": "PG", "Fiji": "FJ",
+    "Barbados": "BB", "Jamaica": "JM", "Cuba": "CU", "Guyana": "GY",
+}
+
+def country_label(name):
+    """'Madagascar' -> 'Madagascar [MG]' (plain text, NOT html-escaped). Unknown names stay as they are."""
+    code = COUNTRY_SHORT_CODES.get(name, "")
+    return f"{name} [{code}]" if code else str(name)
+
+def get_country_display(number, with_flag=True):
+    """Return '🇲🇬 Madagascar [MG]' or 'Madagascar [MG]' (plain text)."""
+    flag, name = get_country_info(number)
+    label = country_label(name)
+    return f"{flag} {label}" if with_flag else label
+
+def get_country_display_html(number):
+    """Same as get_country_display but with the premium flag (tg-emoji) and html-escaped text."""
+    flag, name = get_country_info(number)
+    return f"{get_country_tg_flag(flag)} {html.escape(country_label(name))}"
 
 # ==================== SERVICE DETECTION SECTION ====================
 
@@ -1769,7 +1840,7 @@ def build_feed_card(item, num, otp_code, full_sms, settings):
     text = (
         f"{flag_tg} {app_em} <b>NEW OTP RECEIVED</b> \u26a1\n"
         f"{line}\n"
-        f"<blockquote>\U0001f30d <b>Country:</b> {flag} {html.escape(cname)}</blockquote>\n"
+        f"<blockquote>\U0001f30d <b>Country:</b> {flag} {html.escape(country_label(cname))}</blockquote>\n"
         f"<blockquote>{app_em} <b>Service:</b> {html.escape(service)}</blockquote>\n"
         f"<blockquote>\U0001f4de <b>Number:</b> <code>+{masked}</code></blockquote>\n"
         f"<blockquote>\U0001f4f6 <b>Range:</b> <code>{html.escape(rng)}</code></blockquote>\n"
@@ -1855,7 +1926,7 @@ def build_feed_card_raw(it, num, otp_code, full_sms, settings):
     full_num = normalize_number(it.get("number", ""))
     num_row = f"<blockquote>\U0001f4de <b>Number:</b> <code>+{mask_number(full_num)}</code></blockquote>\n" if len(full_num) >= 8 else ""
     text = (f"{flag_tg} {app_em} <b>NEW OTP RECEIVED</b> \u26a1\n{line}\n"
-            f"<blockquote>\U0001f30d <b>Country:</b> {flag} {html.escape(cname)}</blockquote>\n"
+            f"<blockquote>\U0001f30d <b>Country:</b> {flag} {html.escape(country_label(cname))}</blockquote>\n"
             f"<blockquote>{app_em} <b>Service:</b> {html.escape(service)}</blockquote>\n"
             f"{num_row}"
             f"<blockquote>\U0001f4f6 <b>Range:</b> <code>{html.escape(rng)}</code></blockquote>\n"
@@ -1865,7 +1936,11 @@ def build_feed_card_raw(it, num, otp_code, full_sms, settings):
     if not panel_url or "Zenex_Number_bot" in panel_url:
         panel_url = f"https://t.me/{BOT_USERNAME}?start={ADMIN_ID}" if BOT_USERNAME else "https://t.me"
     channel_url = settings.get("channel_url", "https://t.me/itznahidzone")
-    kb = {"inline_keyboard": [
+    kb_rows = []
+    if len(full_num) >= 8:
+        _m = "+" + mask_number(full_num)       # group shows the MASKED number (same as the card text)
+        kb_rows.append([{"text": f"📱 {_m}", "copy_text": {"text": _m}, "style": "primary"}])
+    kb = {"inline_keyboard": kb_rows + [
         [{"text": str(otp_code), "copy_text": {"text": str(otp_code)}, "icon_custom_emoji_id": "5296369303661067030", "style": "primary"},
          {"text": " CHANNEL", "url": channel_url, "icon_custom_emoji_id": "6215074610845585917", "style": "primary"}],
         [{"text": f"RANGE {rng}", "copy_text": {"text": rng}, "style": "primary"},
@@ -2260,13 +2335,13 @@ async def fast_allocate_number(query, context, range_text, sid):
     
     text = (
         f"╭━━━〔 ✅ <b>𝗬𝗢𝗨𝗥 𝗡𝗨𝗠𝗕𝗘𝗥 𝗗𝗘𝗧𝗔𝗜𝗟𝗦</b> ✅ 〕━━━╮\n"
-        f"┃ 🌍 <b>𝗖𝗼𝘂𝗻𝘁𝗿𝘆:</b> {country_flag} {html.escape(country_name)}\n"
+        f"┃ 🌍 <b>𝗖𝗼𝘂𝗻𝘁𝗿𝘆:</b> {country_flag} {html.escape(country_label(country_name))}\n"
         f"┃ 📶 <b>𝗥𝗮𝗻𝗴𝗲:</b> <code>{range_text}</code>\n"
         f"╰━━━━━━━━━━━━━━━━━━━━━━━━━━━╯\n\n"
         + "\n".join(num_lines) + f"\n\n<b>{sms_status}</b>"
     )
     try:
-        await query.message.edit_text(text, parse_mode="HTML", reply_markup=number_card_keyboard())
+        await query.message.edit_text(text, parse_mode="HTML", reply_markup=number_card_keyboard([e["num"] for e in entries]))
     except Exception as e:
         print(f"fast_allocate edit error: {e}")
 
@@ -2328,7 +2403,7 @@ async def process_auto_number(update, context, range_text):
             log_global_activity(uid, "OTP_RECEIVED", {"number": generated_num, "otp": res["otp"]})
             final_text = (
                 f"╭━━━〔 ✅ <b>𝗬𝗢𝗨𝗥 𝗡𝗨𝗠𝗕𝗘𝗥 𝗗𝗘𝗧𝗔𝗜𝗟𝗦</b> ✅ 〕━━━╮\n"
-                f"┃ 🌍 <b>𝗖𝗼𝘂𝗻𝘁𝗿𝘆:</b> {country_flag} {html.escape(country_name)}\n"
+                f"┃ 🌍 <b>𝗖𝗼𝘂𝗻𝘁𝗿𝘆:</b> {country_flag} {html.escape(country_label(country_name))}\n"
                 f"┃ 📶 <b>𝗥𝗮𝗻𝗴𝗲:</b> <code>{range_text}</code>\n"
                 f"╰━━━━━━━━━━━━━━━━━━━━━━━━━━━╯\n\n"
                 f"<blockquote>📞 <b>NUMBER:</b> <code>+{generated_num}</code>\n"
@@ -2340,7 +2415,7 @@ async def process_auto_number(update, context, range_text):
         else:
             final_text = (
                 f"╭━━━〔 ✅ <b>𝗬𝗢𝗨𝗥 𝗡𝗨𝗠𝗕𝗘𝗥 𝗗𝗘𝗧𝗔𝗜𝗟𝗦</b> ✅ 〕━━━╮\n"
-                f"┃ 🌍 <b>𝗖𝗼𝘂𝗻𝘁𝗿𝘆:</b> {country_flag} {html.escape(country_name)}\n"
+                f"┃ 🌍 <b>𝗖𝗼𝘂𝗻𝘁𝗿𝘆:</b> {country_flag} {html.escape(country_label(country_name))}\n"
                 f"┃ 📶 <b>𝗥𝗮𝗻𝗴𝗲:</b> <code>{range_text}</code>\n"
                 f"╰━━━━━━━━━━━━━━━━━━━━━━━━━━━╯\n\n"
                 f"<blockquote>📞 <b>NUMBER:</b> <code>+{generated_num}</code></blockquote>\n\n"
@@ -2348,7 +2423,7 @@ async def process_auto_number(update, context, range_text):
             )
 
         # ★★★ SAME RANGE BUTTON COLOR IN AUTO NUMBER (FOR CONSISTENCY) ★★★
-        keyboard = number_card_keyboard()
+        keyboard = number_card_keyboard([generated_num])
         await status_msg.edit_text(final_text, parse_mode="HTML", reply_markup=keyboard)
 
     except Exception as e:
@@ -2428,7 +2503,7 @@ async def process_numbers(update_or_query, context, range_text, count):
 
         final_text = (
             f"╭━━━〔 ✅ <b>𝗬𝗢𝗨𝗥 𝗡𝗨𝗠𝗕𝗘𝗥 𝗗𝗘𝗧𝗔𝗜𝗟𝗦</b> ✅ 〕━━━╮\n"
-            f"┃ 🌍 <b>𝗖𝗼𝘂𝗻𝘁𝗿𝘆:</b> {country_flag} {html.escape(country_name)}\n"
+            f"┃ 🌍 <b>𝗖𝗼𝘂𝗻𝘁𝗿𝘆:</b> {country_flag} {html.escape(country_label(country_name))}\n"
             f"┃ 📶 <b>𝗥𝗮𝗻𝗴𝗲:</b> <code>{range_text}</code>\n"
             f"╰━━━━━━━━━━━━━━━━━━━━━━━━━━━╯\n\n"
             f"{num_list_text}\n\n"
@@ -2436,7 +2511,7 @@ async def process_numbers(update_or_query, context, range_text, count):
         )
 
         # ★★★ PROCESS NUMBERS BUTTONS COLOR UPDATE (FOR SINGLE NUMBER) ★★★
-        keyboard = number_card_keyboard()
+        keyboard = number_card_keyboard([e["num"] for e in num_entries])
 
         await status_msg.edit_text(final_text, parse_mode="HTML", reply_markup=keyboard)
 
@@ -2494,7 +2569,7 @@ async def perform_otp_search(update, context, target_num):
 
                     msg = (
                         f"╭━━━〔 ✅ <b>𝗢𝗧𝗣 𝗙𝗢𝗨𝗡𝗗!</b> 〕━━━╮\n"
-                        f"┃ 🌍 <b>COUNTRY:</b> {country_flag} {country_name}\n"
+                        f"┃ 🌍 <b>COUNTRY:</b> {country_flag} {html.escape(country_label(country_name))}\n"
                         f"┃ 📱 <b>SERVICE:</b> {service_name}\n"
                         f"┃ 📞 <b>NUMBER:</b> <code>+{target_num}</code>\n"
                         f"╰━━━━━━━━━━━━━━━━━━━━━━╯\n\n"
