@@ -344,7 +344,7 @@ def number_card_keyboard(numbers=None):
         if n:
             rows.append([_copy_btn(f"📞 +{n}", n)])      # _copy_btn = blue (style primary) + copy_text
     rows += [
-        [InlineKeyboardButton("🔄 SAME RANGE", callback_data="same_range", style="primary")],
+        [InlineKeyboardButton("🔄 SAME RANGE", callback_data="same_range", style="danger")],
         [InlineKeyboardButton("📢 OTP GROUP", url=(load_settings().get("otp_group_url") or CONFIG_OTP_GROUP_LINK), style="success")],
         [InlineKeyboardButton("🔙 BACK", callback_data="back_services", style="danger")],
     ]
@@ -670,15 +670,28 @@ def extract_active_ranges(payload):
             grouped.append(item)
     return grouped if grouped else None
 
-APP_BUTTON_EMOJI = [          # (keyword in app name, emoji) - checked top to bottom
-    ("messenger", "💬"), ("facebook", "📘"), ("instagram", "📸"), ("whatsapp", "🟢"),
-    ("xapp", "✖️"), ("imo", "📹"), ("tiktok", "🎵"), ("telegram", "✈️"),
+APP_BUTTON_EMOJI = [          # (app name, emoji) - longer / more specific names first
+    ("whatsapp business", "🟢"), ("whatsapp", "🟢"), ("messenger", "💬"), ("facebook", "📘"),
+    ("instagram", "📸"), ("telegram", "✈️"), ("xapp", "✖️"), ("imo", "📹"),
+    ("amazon prime", "📦"), ("amazon", "📦"), ("apple", "🍎"), ("google", "🔍"),
+    ("microsoft", "🔷"), ("teams", "👥"), ("tiktok", "🎵"), ("bkash", "💖"),
+    ("bybit", "🟡"), ("binance", "🟡"), ("melbet", "🎰"), ("snapchat", "👻"),
+    ("uber", "🚗"), ("paypal", "💳"), ("discord", "🎮"), ("viber", "🟣"),
+    ("linkedin", "💼"), ("line", "🟩"), ("wechat", "🗨️"), ("twitter", "🐦"),
+    ("x", "✖️"), ("reddit", "👽"), ("pinterest", "📌"), ("twitch", "📺"),
+    ("zoom", "🎥"), ("signal", "🔵"), ("slack", "🧩"), ("skype", "🔹"),
+    ("netflix", "🎬"), ("spotify", "🎧"), ("hoichoi", "🎞️"), ("daraz", "🛍️"),
+    ("foodpanda", "🐼"), ("pathao", "🛵"), ("aliexpress", "🛒"), ("shopee", "🛍️"),
+    ("payoneer", "💸"), ("wise", "💱"), ("chatgpt", "🤖"), ("notion", "📝"),
+    ("github", "🐙"), ("canva", "🎨"), ("figma", "🖌️"), ("upwork", "💼"),
+    ("fiverr", "🟢"), ("yahoo", "📧"), ("dropbox", "📂"), ("coursera", "🎓"),
+    ("duolingo", "🦉"), ("rocket", "🚀"),
 ]
 
 def app_button_emoji(app_name):
     n = str(app_name).lower()
     for k, em in APP_BUTTON_EMOJI:
-        if k in n:
+        if re.search(r"(?<![a-z0-9])" + re.escape(k) + r"(?![a-z0-9])", n):   # whole word only (so "x" != "xapp")
             return em
     return ""
 
