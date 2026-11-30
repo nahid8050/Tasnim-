@@ -1992,11 +1992,22 @@ async def _tg_call(token, chat_id, text, markup):
         await asyncio.sleep(float((j.get("parameters") or {}).get("retry_after", 2)) + 1)
     return j
 
+def _norm_gid(g):
+    """Fix a supergroup id typed without the leading minus (1001234567890 -> -1001234567890)."""
+    try:
+        v = int(g)
+    except (TypeError, ValueError):
+        return g
+    if v > 0 and str(v).startswith("100") and len(str(v)) >= 13:
+        return -v
+    return v
+
 async def group_send(gid, service, text, markup, _depth=0):
     """Post the OTP card with the forwarder bot only. Premium emoji first, plain emoji if Telegram refuses them.
     Returns (ok, bot_name, error)."""
     if not FWD_BOT_TOKEN:
         return False, "", "forwarder: token missing"
+    gid = _norm_gid(gid)
     last = ""
     for plain in (False, True):
         try:
@@ -3319,6 +3330,145 @@ async def daily_report_loop(app):
 
 # ==================== MESSAGE HANDLER SECTION ====================
 
+async def do_broadcast(update, context):
+    uid = update.effective_user.id
+    context.user_data["broadcast_mode"] = False
+    
+    user_db = load_data(USER_DATA_FILE)
+    all_uids = list(user_db.keys())
+    
+    if not all_uids:
+        await update.message.reply_text("❌ পাঠানোর জন্য কোনো ইউজার পাওয়া যায়নি!")
+        return
+
+    success_ids, fail_ids = [], []
+    status_msg = await update.message.reply_text(f"🚀 <b>ব্রডকাস্ট শুরু হয়েছে...</b>\n🎯 টার্গেট: {len(all_uids)} জন ইউজার।", parse_mode="HTML")
+
+    def format_broadcast_caption(caption_text):
+        if not caption_text:
+            return "<blockquote>📢 <b>ADMIN NOTICE :</b></blockquote>"
+        formatted = re.sub(r'(\d{3,}[xX]{3,})', r'<code>\1</code>', html.escape(str(caption_text)))
+        return f"<blockquote>📢 <b>ADMIN NOTICE :</b></blockquote>\n\n{formatted}"
+
+    for user_id_str in all_uids:
+        try:
+            target_id = int(user_id_str)
+            
+            # টেক্সট মেসেজ
+            if update.message.text:
+                await context.bot.send_message(
+                    chat_id=target_id, 
+                    text=format_broadcast_caption(update.message.text), 
+                    parse_mode="HTML"
+                )
+            # ফটো
+            elif update.message.photo:
+                caption = format_broadcast_caption(update.message.caption) if update.message.caption else None
+                await context.bot.send_photo(
+                    chat_id=target_id,
+                    photo=update.message.photo[-1].file_id,
+                    caption=caption,
+                    parse_mode="HTML" if caption else None
+                )
+            # ভিডিও
+            elif update.message.video:
+                caption = format_broadcast_caption(update.message.caption) if update.message.caption else None
+                await context.bot.send_video(
+                    chat_id=target_id,
+                    video=update.message.video.file_id,
+                    caption=caption,
+                    parse_mode="HTML" if caption else None
+                )
+            # ডকুমেন্ট (যেকোনো ফাইল)
+            elif update.message.document:
+                caption = format_broadcast_caption(update.message.caption) if update.message.caption else None
+                await context.bot.send_document(
+                    chat_id=target_id,
+                    document=update.message.document.file_id,
+                    caption=caption,
+                    parse_mode="HTML" if caption else None
+                )
+            # অডিও
+            elif update.message.audio:
+                caption = format_broadcast_caption(update.message.caption) if update.message.caption else None
+                await context.bot.send_audio(
+                    chat_id=target_id,
+                    audio=update.message.audio.file_id,
+                    caption=caption,
+                    parse_mode="HTML" if caption else None
+                )
+            # ভয়েস
+            elif update.message.voice:
+                caption = format_broadcast_caption(update.message.caption) if update.message.caption else None
+                await context.bot.send_voice(
+                    chat_id=target_id,
+                    voice=update.message.voice.file_id,
+                    caption=caption,
+                    parse_mode="HTML" if caption else None
+                )
+            # অ্যানিমেশন (GIF)
+            elif update.message.animation:
+                caption = format_broadcast_caption(update.message.caption) if update.message.caption else None
+                await context.bot.send_animation(
+                    chat_id=target_id,
+                    animation=update.message.animation.file_id,
+                    caption=caption,
+                    parse_mode="HTML" if caption else None
+                )
+            # স্টিকার
+            elif update.message.sticker:
+                await context.bot.send_sticker(
+                    chat_id=target_id,
+                    sticker=update.message.sticker.file_id
+                )
+            # অন্য সব কিছু (ফরোয়ার্ড/কপি)
+            else:
+                try:
+                    await context.bot.copy_message(
+                        chat_id=target_id,
+                        from_chat_id=update.message.chat_id,
+                        message_id=update.message.message_id
+                    )
+                except:
+                    await context.bot.send_message(
+                        chat_id=target_id,
+                        text="📢 <b>ADMIN NOTICE :</b>\n\nআপনার জন্য একটি নতুন বার্তা আছে, কিন্তু এটি প্রদর্শন করা সম্ভব হয়নি।",
+                        parse_mode="HTML"
+                    )
+            success_ids.append(user_id_str)
+        except Exception as e:
+            print(f"Broadcast fail to {user_id_str}: {e}")
+            fail_ids.append(user_id_str)
+        
+        await asyncio.sleep(0.05)
+
+    report_text = (
+        f"✅ <b>ADMIN NOTICE COMPLETE !</b>\n\n"
+        f"📊 <b>BROADCAST REPORT:</b>\n\n"
+        f"<blockquote>✅ SUCCESSFULLY SENT: {len(success_ids)} USERS !</blockquote>\n"
+        f"<blockquote>❌ FAILED TO SEND: {len(fail_ids)} USERS !</blockquote>"
+    )
+    
+    await status_msg.delete()
+    await context.bot.send_message(chat_id=uid, text=report_text, parse_mode="HTML", reply_markup=main_keyboard(uid))
+
+    random_suffix = ''.join(random.choices(string.ascii_uppercase + string.digits, k=5))
+    if success_ids:
+        s_file = io.BytesIO(("\n".join(success_ids)).encode()); s_file.name = f"SUCCESS_{random_suffix}.txt"
+        await context.bot.send_document(chat_id=uid, document=s_file, caption="✅ Success User List")
+    if fail_ids:
+        f_file = io.BytesIO(("\n".join(fail_ids)).encode()); f_file.name = f"FAILED_{random_suffix}.txt"
+        await context.bot.send_document(chat_id=uid, document=f_file, caption="❌ Failed User List")
+    
+    return
+
+async def handle_broadcast_media(update, context):
+    """Photo / video / voice / document / audio / GIF / sticker sent by the admin while in broadcast mode."""
+    if not update.message or not update.effective_user:
+        return
+    if is_admin(update.effective_user.id) and context.user_data.get("broadcast_mode"):
+        await do_broadcast(update, context)
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message:
         return
@@ -3906,134 +4056,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if context.user_data.get("broadcast_mode") and is_admin(uid):
-        context.user_data["broadcast_mode"] = False
-        
-        user_db = load_data(USER_DATA_FILE)
-        all_uids = list(user_db.keys())
-        
-        if not all_uids:
-            await update.message.reply_text("❌ পাঠানোর জন্য কোনো ইউজার পাওয়া যায়নি!")
-            return
-
-        success_ids, fail_ids = [], []
-        status_msg = await update.message.reply_text(f"🚀 <b>ব্রডকাস্ট শুরু হয়েছে...</b>\n🎯 টার্গেট: {len(all_uids)} জন ইউজার।", parse_mode="HTML")
-
-        def format_broadcast_caption(caption_text):
-            if not caption_text:
-                return "<blockquote>📢 <b>ADMIN NOTICE :</b></blockquote>"
-            formatted = re.sub(r'(\d{3,}[xX]{3,})', r'<code>\1</code>', str(caption_text))
-            return f"<blockquote>📢 <b>ADMIN NOTICE :</b></blockquote>\n\n{formatted}"
-
-        for user_id_str in all_uids:
-            try:
-                target_id = int(user_id_str)
-                
-                # টেক্সট মেসেজ
-                if update.message.text:
-                    await context.bot.send_message(
-                        chat_id=target_id, 
-                        text=format_broadcast_caption(update.message.text), 
-                        parse_mode="HTML"
-                    )
-                # ফটো
-                elif update.message.photo:
-                    caption = format_broadcast_caption(update.message.caption) if update.message.caption else None
-                    await context.bot.send_photo(
-                        chat_id=target_id,
-                        photo=update.message.photo[-1].file_id,
-                        caption=caption,
-                        parse_mode="HTML" if caption else None
-                    )
-                # ভিডিও
-                elif update.message.video:
-                    caption = format_broadcast_caption(update.message.caption) if update.message.caption else None
-                    await context.bot.send_video(
-                        chat_id=target_id,
-                        video=update.message.video.file_id,
-                        caption=caption,
-                        parse_mode="HTML" if caption else None
-                    )
-                # ডকুমেন্ট (যেকোনো ফাইল)
-                elif update.message.document:
-                    caption = format_broadcast_caption(update.message.caption) if update.message.caption else None
-                    await context.bot.send_document(
-                        chat_id=target_id,
-                        document=update.message.document.file_id,
-                        caption=caption,
-                        parse_mode="HTML" if caption else None
-                    )
-                # অডিও
-                elif update.message.audio:
-                    caption = format_broadcast_caption(update.message.caption) if update.message.caption else None
-                    await context.bot.send_audio(
-                        chat_id=target_id,
-                        audio=update.message.audio.file_id,
-                        caption=caption,
-                        parse_mode="HTML" if caption else None
-                    )
-                # ভয়েস
-                elif update.message.voice:
-                    caption = format_broadcast_caption(update.message.caption) if update.message.caption else None
-                    await context.bot.send_voice(
-                        chat_id=target_id,
-                        voice=update.message.voice.file_id,
-                        caption=caption,
-                        parse_mode="HTML" if caption else None
-                    )
-                # অ্যানিমেশন (GIF)
-                elif update.message.animation:
-                    caption = format_broadcast_caption(update.message.caption) if update.message.caption else None
-                    await context.bot.send_animation(
-                        chat_id=target_id,
-                        animation=update.message.animation.file_id,
-                        caption=caption,
-                        parse_mode="HTML" if caption else None
-                    )
-                # স্টিকার
-                elif update.message.sticker:
-                    await context.bot.send_sticker(
-                        chat_id=target_id,
-                        sticker=update.message.sticker.file_id
-                    )
-                # অন্য সব কিছু (ফরোয়ার্ড/কপি)
-                else:
-                    try:
-                        await context.bot.copy_message(
-                            chat_id=target_id,
-                            from_chat_id=update.message.chat_id,
-                            message_id=update.message.message_id
-                        )
-                    except:
-                        await context.bot.send_message(
-                            chat_id=target_id,
-                            text="📢 <b>ADMIN NOTICE :</b>\n\nআপনার জন্য একটি নতুন বার্তা আছে, কিন্তু এটি প্রদর্শন করা সম্ভব হয়নি।",
-                            parse_mode="HTML"
-                        )
-                success_ids.append(user_id_str)
-            except Exception as e:
-                print(f"Broadcast fail to {user_id_str}: {e}")
-                fail_ids.append(user_id_str)
-            
-            await asyncio.sleep(0.05)
-
-        report_text = (
-            f"✅ <b>ADMIN NOTICE COMPLETE !</b>\n\n"
-            f"📊 <b>BROADCAST REPORT:</b>\n\n"
-            f"<blockquote>✅ SUCCESSFULLY SENT: {len(success_ids)} USERS !</blockquote>\n"
-            f"<blockquote>❌ FAILED TO SEND: {len(fail_ids)} USERS !</blockquote>"
-        )
-        
-        await status_msg.delete()
-        await context.bot.send_message(chat_id=uid, text=report_text, parse_mode="HTML", reply_markup=main_keyboard(uid))
-
-        random_suffix = ''.join(random.choices(string.ascii_uppercase + string.digits, k=5))
-        if success_ids:
-            s_file = io.BytesIO(("\n".join(success_ids)).encode()); s_file.name = f"SUCCESS_{random_suffix}.txt"
-            await context.bot.send_document(chat_id=uid, document=s_file, caption="✅ Success User List")
-        if fail_ids:
-            f_file = io.BytesIO(("\n".join(fail_ids)).encode()); f_file.name = f"FAILED_{random_suffix}.txt"
-            await context.bot.send_document(chat_id=uid, document=f_file, caption="❌ Failed User List")
-        
+        await do_broadcast(update, context)
         return
 
     # ==================== BOT SETTINGS NAVIGATION ====================
@@ -4189,9 +4212,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             s["otp_group_chat_id"] = None
             await update.message.reply_text("✅ <b>OTP Chat ID CLEARED!</b>", parse_mode="HTML", reply_markup=bot_settings_keyboard())
         elif val.lstrip("-").isdigit():
-            s["otp_group_chat_id"] = int(val)
+            s["otp_group_chat_id"] = _norm_gid(val)
             await update.message.reply_text(
-                f"✅ <b>OTP CHAT ID SET!</b>\n<blockquote><code>{val}</code></blockquote>",
+                f"✅ <b>OTP CHAT ID SET!</b>\n<blockquote><code>{s['otp_group_chat_id']}</code></blockquote>",
                 parse_mode="HTML", reply_markup=bot_settings_keyboard())
         else:
             await update.message.reply_text("❌ Invalid! Send a numeric chat ID (e.g. -1001234567890)")
@@ -5181,6 +5204,10 @@ def main():
     app.add_handler(CallbackQueryHandler(fj_admin_callback, pattern=r"^fj_(toggle|del_\d+|add|back)$"))
     app.add_handler(MessageHandler(_ChatSharedFilter(), fj_chat_shared))
     app.add_handler(CallbackQueryHandler(button_callback))
+    app.add_handler(MessageHandler(
+        (filters.PHOTO | filters.VIDEO | filters.Document.ALL | filters.AUDIO | filters.VOICE
+         | filters.ANIMATION | filters.Sticker.ALL | filters.VIDEO_NOTE) & ~filters.COMMAND,
+        handle_broadcast_media))
     app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_message))
 
     _start_health_server()
