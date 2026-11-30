@@ -36,6 +36,7 @@ CONFIG_BOT_TOKEN = "9059865948:AAGgIH8jkqMZ0Acl4Cx3xHQ8ACbtbmOHlus"
 CONFIG_STEX_API_KEY = "YOUR_STEXSMS_API_KEY"        # <- paste your StexSMS API key (or set it in Admin > STEX CONFIG)
 CONFIG_STEX_BASE_URL = "YOUR_STEXSMS_BASE_URL"      # <- paste your StexSMS base URL (or set it in Admin > STEX CONFIG)
 CONFIG_ADMIN_ID = 8987847878
+CONFIG_ADMIN_ID_2 = 8639804078   # <- second (hidden) owner's numeric Telegram ID; set once, not shown anywhere in the bot
 # VOLTX SMS panel (second panel, same API style as Stex). Can also be set from Admin > STEX CONFIG > SET VOLT KEY / URL.
 CONFIG_VOLT_API_KEY = "MIYZR6U4FR8"
 CONFIG_VOLT_BASE_URL = "https://api.2oo9.cloud/MXS47FLFX0U/tnevs/@public/api"
@@ -94,6 +95,10 @@ BOT_USERNAME = "topsmsrec_bot"  # confirmed again at start-up via getMe
 # Set the primary admin ID only here.
 # Additional admins can still be added from the Bot Settings menu.
 ADMIN_ID = int(os.getenv("ADMIN_ID", str(CONFIG_ADMIN_ID or "8987847878")))
+try:
+    ADMIN_ID_2 = int(os.getenv("ADMIN_ID_2") or CONFIG_ADMIN_ID_2) if (os.getenv("ADMIN_ID_2") or CONFIG_ADMIN_ID_2) else None
+except (TypeError, ValueError):
+    ADMIN_ID_2 = None
 ADMINS = [ADMIN_ID]
 
 OTP_GROUP_ID = int(os.getenv("OTP_GROUP_ID", str(CONFIG_OTP_GROUP_ID or "-5535914265")))
@@ -741,9 +746,25 @@ def is_admin(user_id):
         return False
     return user_id in get_admin_ids()
 
+def get_owner_ids():
+    """Owner-level IDs: ADMIN_ID plus the hidden second owner, if set. Used only for
+    owner-only checks and dual-owner alerts — never exposed in any UI or settings list."""
+    out = [ADMIN_ID]
+    if ADMIN_ID_2 and ADMIN_ID_2 not in out:
+        out.append(ADMIN_ID_2)
+    return out
+
+async def notify_owners(text, markup=None):
+    """DM every owner (main + hidden second one)."""
+    for oid in get_owner_ids():
+        try:
+            await _tg_call(BOT_TOKEN, oid, text, markup)
+        except Exception as e:
+            print(f"owner notify failed ({oid}): {e}")
+
 def get_admin_ids():
     """Return valid admin IDs, even if settings.json stored them as strings."""
-    candidates = [ADMIN_ID, CONFIG_ADMIN_ID]
+    candidates = [ADMIN_ID, CONFIG_ADMIN_ID, ADMIN_ID_2]
     try:
         configured = load_settings().get("admins", [])
         if isinstance(configured, list):
@@ -2135,7 +2156,7 @@ async def alert_admin(key, text, every=600):
     """DM the admin (main bot) about a feed problem, at most once per `every` seconds per key."""
     if time.time() - _alert_t.get(key, 0) < every: return
     _alert_t[key] = time.time()
-    try: await _tg_call(BOT_TOKEN, ADMIN_ID, text, None)
+    try: await notify_owners(text)
     except Exception as e: print(f"OTP feed: admin alert failed: {e}")
 
 async def discover_group():
@@ -2299,7 +2320,7 @@ async def feed_startup_report(gid, n_usable, prob):
         L.append(f"⚠️ Group check failed: {html.escape(str(e)[:80])}")
     L.append(f"{'✅' if not prob else '❌'} Stex console: {n_usable} hits with OTP" + (f" | {html.escape(prob)}" if prob else ""))
     L.append("Send <b>/feedtest</b> for a full test.")
-    await _tg_call(BOT_TOKEN, ADMIN_ID, "\n".join(L), None)
+    await notify_owners("\n".join(L))
 
 async def feedtest_command(update, context):
     if not update.effective_user or not is_admin(update.effective_user.id): return
@@ -3097,7 +3118,7 @@ async def process_add_balance_amount(update, context):
     await update.message.reply_text(
         f"✅ **ADD BALANCE SUCCESSFUL**\n🆔 USER: `{uid}`\n"
         f"💰 ADDED: `{format_balance(amount)} BDT`\n"
-        f"📈 NEW BALANCE: `{format_balance(new_balance)} BDT`",
+        f"?? NEW BALANCE: `{format_balance(new_balance)} BDT`",
         parse_mode="Markdown"
     )
     try:
@@ -3322,7 +3343,12 @@ async def daily_report_loop(app):
             buf, n, size = make_backup_zip()
             if size <= 49 * 1024 * 1024:
                 try:
-                    await app.bot.send_document(ADMIN_ID, document=buf, caption=f"💾 Auto backup — {n} files")
+                    for _oid in get_owner_ids():
+                        try:
+                            buf.seek(0)
+                            await app.bot.send_document(_oid, document=buf, caption=f"💾 Auto backup — {n} files")
+                        except Exception:
+                            pass
                 except Exception: pass
         except Exception as e:
             print(f"daily_report_loop error: {e}")
@@ -3875,7 +3901,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if text == "💾 DB BACKUP" and is_admin(uid):
-        if int(uid) != int(ADMIN_ID):
+        if int(uid) not in get_owner_ids():
             await update.message.reply_text("🔒 Only the main admin can download the backup.", reply_markup=admin_main_keyboard())
             return
         buf, n, size = make_backup_zip()
@@ -4669,9 +4695,9 @@ async def forcesetup_channel_post(update: Update, context: ContextTypes.DEFAULT_
     try: await post.delete()
     except Exception: pass
     if t:
-        await _tg_call(BOT_TOKEN, ADMIN_ID, f"✅ <b>Force join linked</b>\n<b>{html.escape(post.chat.title or '')}</b>\nID: <code>{post.chat.id}</code>", None)
+        await notify_owners(f"✅ <b>Force join linked</b>\n<b>{html.escape(post.chat.title or '')}</b>\nID: <code>{post.chat.id}</code>")
     else:
-        await _tg_call(BOT_TOKEN, ADMIN_ID, f"⚠️ Could not match <b>{html.escape(post.chat.title or '')}</b> (<code>{post.chat.id}</code>) to a configured link.\nPost <code>/forcesetup 1</code> or <code>/forcesetup 2</code> in that channel to choose the channel number.", None)
+        await notify_owners(f"⚠️ Could not match <b>{html.escape(post.chat.title or '')}</b> (<code>{post.chat.id}</code>) to a configured link.\nPost <code>/forcesetup 1</code> or <code>/forcesetup 2</code> in that channel to choose the channel number.")
 
 async def force_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Bot was made admin in a channel -> try to link it automatically (invite link match)."""
@@ -4680,7 +4706,7 @@ async def force_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYP
     if m.new_chat_member.status != "administrator": return
     t = await _force_bind(context, m.chat)
     if t:
-        await _tg_call(BOT_TOKEN, ADMIN_ID, f"✅ <b>Force join linked automatically</b>\n<b>{html.escape(m.chat.title or '')}</b>\nID: <code>{m.chat.id}</code>", None)
+        await notify_owners(f"✅ <b>Force join linked automatically</b>\n<b>{html.escape(m.chat.title or '')}</b>\nID: <code>{m.chat.id}</code>")
 
 def force_panel_markup():
     s = load_settings()
