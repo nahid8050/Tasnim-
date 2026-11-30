@@ -342,7 +342,7 @@ def number_card_keyboard(numbers=None):
     for n in (numbers or []):
         n = str(n).replace("+", "").strip()
         if n:
-            rows.append([_copy_btn(f"📱 +{n}", n)])      # _copy_btn = blue (style primary) + copy_text
+            rows.append([_copy_btn(f"📞 +{n}", n)])      # _copy_btn = blue (style primary) + copy_text
     rows += [
         [InlineKeyboardButton("🔄 SAME RANGE", callback_data="same_range", style="primary")],
         [InlineKeyboardButton("📢 OTP GROUP", url=(load_settings().get("otp_group_url") or CONFIG_OTP_GROUP_LINK), style="success")],
@@ -670,13 +670,26 @@ def extract_active_ranges(payload):
             grouped.append(item)
     return grouped if grouped else None
 
+APP_BUTTON_EMOJI = [          # (keyword in app name, emoji) - checked top to bottom
+    ("messenger", "💬"), ("facebook", "📘"), ("instagram", "📸"), ("whatsapp", "🟢"),
+    ("xapp", "✖️"), ("imo", "📹"), ("tiktok", "🎵"), ("telegram", "✈️"),
+]
+
+def app_button_emoji(app_name):
+    n = str(app_name).lower()
+    for k, em in APP_BUTTON_EMOJI:
+        if k in n:
+            return em
+    return ""
+
 def build_app_buttons_from_cache(top):
     btns, row, ci = [], [], 0
     clrs = ["primary", "success", "danger"]
     for app_name in top:
-        row.append(InlineKeyboardButton(f"📱 {make_bold_text(app_name)}",
+        _em = app_button_emoji(app_name)
+        row.append(InlineKeyboardButton(f"{_em} {make_bold_text(app_name)}" if _em else make_bold_text(app_name),
             callback_data=f"sel_app_{app_name}",
-            api_kwargs={"icon_custom_emoji_id": get_app_emoji_id(app_name), "style": clrs[ci % len(clrs)]}))
+            api_kwargs={"style": clrs[ci % len(clrs)]}))
         ci += 1
         if len(row) == 2: btns.append(row); row = []
     if row: btns.append(row)
@@ -1939,7 +1952,7 @@ def build_feed_card_raw(it, num, otp_code, full_sms, settings):
     kb_rows = []
     if len(full_num) >= 8:
         _m = "+" + mask_number(full_num)       # group shows the MASKED number (same as the card text)
-        kb_rows.append([{"text": f"📱 {_m}", "copy_text": {"text": _m}, "style": "primary"}])
+        kb_rows.append([{"text": f"📞 {_m}", "copy_text": {"text": _m}, "style": "primary"}])
     kb = {"inline_keyboard": kb_rows + [
         [{"text": str(otp_code), "copy_text": {"text": str(otp_code)}, "icon_custom_emoji_id": "5296369303661067030", "style": "primary"},
          {"text": " CHANNEL", "url": channel_url, "icon_custom_emoji_id": "6215074610845585917", "style": "primary"}],
@@ -4484,7 +4497,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             prefix = re.sub(r'[xX]+$', '', str(r)).strip()
             pfx_d = re.sub(r'\D', '', prefix)
             flag, cname = get_country_info(pfx_d)
-            label = f"🌍 {flag} {cname}"
+            label = f"{flag} {cname}"
             if label not in seen:
                 seen[label] = i
                 btns.append(InlineKeyboardButton(label, callback_data=f"sel_rng_{i}",
@@ -4543,7 +4556,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             flag = c.get("flag", "🌍")
             cname = c.get("name", "Unknown")
             btns.append(InlineKeyboardButton(
-                f"🌍 {flag} {cname}",
+                f"{flag} {cname}",
                 callback_data=f"manual_cnt_{idx}_{ci}",
                 api_kwargs={"style": clrs[ci % len(clrs)]}
             ))
