@@ -2327,8 +2327,7 @@ async def fast_allocate_number(query, context, range_text, sid):
                 f"🔑 <b>OTP:</b> <code>{otp_safe}</code>"
                 + (f"\n📩 <b>SMS:</b> <code>{sms_safe}</code>" if sms_safe else "")
                 + f"\n💰 <b>+{otp_bonus:.2f} BDT ADDED</b></blockquote>")
-        else:
-            num_lines.append(f"<blockquote>📞 <b>NUMBER:</b> <code>+{e['num']}</code></blockquote>")
+        # waiting (no OTP yet): number is shown in the blue copy button only, no text line
 
     any_instant = any(e["otp_now"] and e["otp"] for e in entries)
     sms_status = "✅ 𝗢𝗧𝗣 𝗥𝗘𝗖𝗘𝗜𝗩𝗘𝗗 𝗜𝗡𝗦𝗧𝗔𝗡𝗧𝗟𝗬!" if any_instant else "📩 𝗦𝗠𝗦 𝗦𝘁𝗮𝘁𝘂𝘀: ⏳ 𝗪𝗔𝗜𝗧𝗜𝗡𝗚..."
@@ -2338,7 +2337,7 @@ async def fast_allocate_number(query, context, range_text, sid):
         f"┃ 🌍 <b>𝗖𝗼𝘂𝗻𝘁𝗿𝘆:</b> {country_flag} {html.escape(country_label(country_name))}\n"
         f"┃ 📶 <b>𝗥𝗮𝗻𝗴𝗲:</b> <code>{range_text}</code>\n"
         f"╰━━━━━━━━━━━━━━━━━━━━━━━━━━━╯\n\n"
-        + "\n".join(num_lines) + f"\n\n<b>{sms_status}</b>"
+        + ("\n".join(num_lines) + "\n\n" if num_lines else "") + f"<b>{sms_status}</b>"
     )
     try:
         await query.message.edit_text(text, parse_mode="HTML", reply_markup=number_card_keyboard([e["num"] for e in entries]))
@@ -2418,7 +2417,6 @@ async def process_auto_number(update, context, range_text):
                 f"┃ 🌍 <b>𝗖𝗼𝘂𝗻𝘁𝗿𝘆:</b> {country_flag} {html.escape(country_label(country_name))}\n"
                 f"┃ 📶 <b>𝗥𝗮𝗻𝗴𝗲:</b> <code>{range_text}</code>\n"
                 f"╰━━━━━━━━━━━━━━━━━━━━━━━━━━━╯\n\n"
-                f"<blockquote>📞 <b>NUMBER:</b> <code>+{generated_num}</code></blockquote>\n\n"
                 f"<b>📩 𝗦𝗠𝗦 𝗦𝘁𝗮𝘁𝘂𝘀: ⏳ 𝗪𝗔𝗜𝗧𝗜𝗡𝗚...</b>"
             )
 
@@ -2494,8 +2492,9 @@ async def process_numbers(update_or_query, context, range_text, count):
                     + f"\n💰 <b>+{otp_bonus:.2f} BDT ADDED</b></blockquote>"
                 )
             else:
-                line = f"<blockquote>📞 <b>NUMBER:</b> <code>+{entry['num']}</code></blockquote>"
-            num_lines.append(line)
+                line = None      # waiting: number is in the blue copy button only
+            if line:
+                num_lines.append(line)
 
         num_list_text = "\n".join(num_lines)
         any_instant = any(e["otp_now"] and e["otp"] for e in num_entries)
@@ -2506,8 +2505,8 @@ async def process_numbers(update_or_query, context, range_text, count):
             f"┃ 🌍 <b>𝗖𝗼𝘂𝗻𝘁𝗿𝘆:</b> {country_flag} {html.escape(country_label(country_name))}\n"
             f"┃ 📶 <b>𝗥𝗮𝗻𝗴𝗲:</b> <code>{range_text}</code>\n"
             f"╰━━━━━━━━━━━━━━━━━━━━━━━━━━━╯\n\n"
-            f"{num_list_text}\n\n"
-            f"<b>{sms_status}</b>"
+            + (f"{num_list_text}\n\n" if num_list_text else "")
+            + f"<b>{sms_status}</b>"
         )
 
         # ★★★ PROCESS NUMBERS BUTTONS COLOR UPDATE (FOR SINGLE NUMBER) ★★★
