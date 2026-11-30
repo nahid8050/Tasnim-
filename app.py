@@ -1,6 +1,7 @@
 import asyncio
 import io
 import re
+import zlib
 import json
 import html
 import os
@@ -688,12 +689,19 @@ APP_BUTTON_EMOJI = [          # (app name, emoji) - longer / more specific names
     ("duolingo", "🦉"), ("rocket", "🚀"),
 ]
 
+AUTO_APP_EMOJI_POOL = ["🔹", "🔸", "🔷", "🔶", "💠", "⭐", "🌟", "✨", "🔔", "📲", "🟦", "🟧", "🟪", "🟥", "🧿", "🎯", "🚀", "🔥", "💎", "🎁", "🎈", "🎉", "🎵", "🎧", "🎮", "🎲", "🧩", "🎨", "📷", "🎬", "📺", "📡", "🔑", "🔒", "🛡️", "🧭", "🗺️", "⚡", "🌈", "☀️", "🌙", "🍀", "🌸", "🌺", "🌻", "🍎", "🍊", "🍋", "🍇", "🍓", "🍒", "🥭", "🍉", "🍔", "🍕", "🍩", "☕", "🐼", "🦊", "🦁", "🐯", "🐬", "🦋", "🐝", "🦉", "🐙", "🐳", "🚗", "🏍️", "🚲", "✈️", "🚢", "⚽", "🏀", "🏆", "🥇", "🎓", "📚", "💡", "🔧", "🛠️", "💼", "📦", "🛒", "🛍️", "💳", "💵", "💰", "📈", "📌", "📎", "✏️", "📝", "💬", "📞", "📧", "🔗", "🧲", "⚙️", "🪄", "🎪", "🏁", "🌍", "🗽", "🏰"]
+
 def app_button_emoji(app_name):
     n = str(app_name).lower()
     for k, em in APP_BUTTON_EMOJI:
         if re.search(r"(?<![a-z0-9])" + re.escape(k) + r"(?![a-z0-9])", n):   # whole word only (so "x" != "xapp")
             return em
-    return ""
+    # Not in the list above (e.g. a service added later): give it an emoji automatically.
+    # Picked from a pool by a stable hash of the name, so the same app always gets the same emoji.
+    n = n.strip()
+    if not n:
+        return ""
+    return AUTO_APP_EMOJI_POOL[zlib.crc32(n.encode("utf-8")) % len(AUTO_APP_EMOJI_POOL)]
 
 def build_app_buttons_from_cache(top):
     btns, row, ci = [], [], 0
