@@ -26,7 +26,7 @@ try:
     from telegram import KeyboardButtonRequestChat, ChatAdministratorRights
 except ImportError:      # very old PTB
     KeyboardButtonRequestChat = ChatAdministratorRights = None
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters, CallbackQueryHandler, ChatMemberHandler
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters, CallbackQueryHandler, ChatMemberHandler, TypeHandler
 from telegram.ext.filters import MessageFilter
 
 # ==================== LOCAL CONFIGURATION ====================
@@ -805,6 +805,41 @@ def save_banned_users(banned_list):
     with open(BANNED_USERS_FILE, "w") as f:
         json.dump(banned_list, f, indent=4)
 
+BAN_REASONS_FILE = "ban_reasons.json"
+
+def load_ban_reasons():
+    try:
+        with open(BAN_REASONS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def _save_ban_reasons(d):
+    with open(BAN_REASONS_FILE, "w", encoding="utf-8") as f:
+        json.dump(d, f, indent=4, ensure_ascii=False)
+
+def set_ban_reason(uid, reason, by=None):
+    d = load_ban_reasons()
+    d[str(uid)] = {"reason": reason, "by": str(by or ""), "time": datetime.now().isoformat()}
+    _save_ban_reasons(d)
+
+def clear_ban_reason(uid):
+    d = load_ban_reasons()
+    if str(uid) in d:
+        del d[str(uid)]
+        _save_ban_reasons(d)
+
+def get_ban_reason(uid):
+    return (load_ban_reasons().get(str(uid)) or {}).get("reason") or ""
+
+def banned_text(uid):
+    """Plain-text message shown to a banned user (includes the ban reason)."""
+    r = get_ban_reason(uid)
+    t = "🚫 YOU ARE BANNED 🚫"
+    if r:
+        t += f"\n\n📝 Reason: {r}"
+    return t + "\n📞 Contact support if you think this is a mistake."
+
 def is_user_banned(uid):
     banned_list = load_banned_users()
     return str(uid) in banned_list
@@ -1249,6 +1284,8 @@ def admin_main_keyboard():
         [make_reply_btn("💸 WITHDRAWAL MANAGEMENT", emoji_id="6233367447789899509", style="danger"),
          make_reply_btn("💬 SUPPORT CHAT",           emoji_id="5267294466716244344", style="primary")],
         [make_reply_btn("⏳ PENDING WITHDRAWALS", emoji_id="6217721388736712699", style="danger")],
+        [make_reply_btn("📈 DAILY REPORT",        emoji_id="5231200819986047254", style="primary"),
+         make_reply_btn("💾 DB BACKUP",           emoji_id="5375338737028841420", style="success")],
         [make_reply_btn("🔙 BACK TO MAIN",         emoji_id="5267490665117275176", style="primary")]
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
@@ -1259,6 +1296,7 @@ def user_management_keyboard():
          make_reply_btn("🆔 ALL USER ID",               emoji_id="5352861489541714456", style="success")],
         [make_reply_btn("🚫 BAN USER LIST",             emoji_id="5420323339723881652", style="danger"),
          make_reply_btn("💰 ALL USER BALANCE",          emoji_id="6233367447789899509", style="primary")],
+        [make_reply_btn("🔍 USER SEARCH",               emoji_id="5352861489541714456", style="success")],
         [make_reply_btn("🔙 BACK TO ADMIN",             emoji_id="5267490665117275176", style="danger")]
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
@@ -1394,7 +1432,7 @@ def get_user(uid):
     uid = str(uid)
     data = load_data()
     if uid not in data:
-        data[uid] = {"user_id": uid, "balance": 0.0, "total_numbers": 0, "referral_count": 0}
+        data[uid] = {"user_id": uid, "balance": 0.0, "total_numbers": 0, "referral_count": 0, "joined_at": datetime.now().isoformat()}
         save_data(data)
     return data[uid]
 
@@ -1414,6 +1452,28 @@ def get_all_users():
 def user_exists(uid):
     data = load_data(USER_DATA_FILE)
     return str(uid) in data
+
+def save_user_info(tg_user):
+    """Save/refresh the user's Telegram full name & username in the user DB."""
+    if not tg_user or tg_user.is_bot:
+        return
+    uid_str = str(tg_user.id)
+    data = load_data(USER_DATA_FILE)
+    if uid_str not in data:
+        return  # only update users that already exist in DB
+    full_name = (tg_user.full_name or "").strip()
+    username = tg_user.username or ""
+    rec = data[uid_str]
+    if rec.get("full_name") != full_name or rec.get("username") != username:
+        rec["full_name"] = full_name
+        rec["username"] = username
+        save_data(data, USER_DATA_FILE)
+
+async def track_user_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        save_user_info(update.effective_user)
+    except Exception as e:
+        print(f"track_user_info error: {e}")
 
 # ==================== STATS FUNCTIONS SECTION ====================
 
@@ -1526,7 +1586,7 @@ def get_global_system_stats():
 async def leaderboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if is_user_banned(uid):
-        await update.message.reply_text("🚫 YOU ARE BANNED 🚫", reply_markup=main_keyboard(uid))
+        await update.message.reply_text(banned_text(uid), reply_markup=main_keyboard(uid))
         return
 
     stats_data = load_stats()
@@ -1594,7 +1654,7 @@ def generate_2fa_code(secret_key):
 async def get_2fa_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if is_user_banned(uid):
-        await update.message.reply_text("🚫 YOU ARE BANNED 🚫", reply_markup=main_keyboard(uid))
+        await update.message.reply_text(banned_text(uid), reply_markup=main_keyboard(uid))
         return
     context.user_data["mode"] = "get_2fa"
     await update.message.reply_text(
@@ -1648,7 +1708,7 @@ def build_manual_service_buttons():
 async def show_app_selection(update, context):
     uid = update.effective_user.id
     if is_user_banned(uid):
-        await update.message.reply_text("🚫 YOU ARE BANNED 🚫", reply_markup=main_keyboard(uid))
+        await update.message.reply_text(banned_text(uid), reply_markup=main_keyboard(uid))
         return
     context.user_data.pop("top_ranges_by_app", None)
 
@@ -1803,7 +1863,18 @@ async def monitor_loop(app):
                             panel_url = f"https://t.me/{BOT_USERNAME}?start={ADMIN_ID}" if BOT_USERNAME else "https://t.me"
                         channel_url = settings.get("channel_url", "https://t.me/itznahidzone")
                         masked = mask_number(clean_num)
-                        user_msg  = f"{flag_tg} {app_em} +{clean_num}"
+                        _svc = str(purchased_app).strip() or "Unknown"
+                        _svc = _svc.title() if _svc.islower() else _svc
+                        _now_bd = datetime.utcnow() + timedelta(hours=6)
+                        _ln = "\u2501" * 16
+                        user_msg = (
+                            f"{flag_tg} {app_em} <b>OTP RECEIVED</b> \u26a1\n{_ln}\n"
+                            f"<blockquote>{app_em} <b>Service:</b> {html.escape(_svc)}</blockquote>\n"
+                            f"<blockquote>\U0001f4de <b>Number:</b> <code>+{clean_num}</code></blockquote>\n"
+                            f"<blockquote>\U0001f511 <b>OTP:</b> <code>{html.escape(str(otp_code))}</code></blockquote>\n"
+                            f"<blockquote>\U0001f4b0 <b>Bonus:</b> +{otp_bonus} BDT</blockquote>\n"
+                            f"{_ln}\n\u23f0 <i>{_now_bd.strftime('%I:%M:%S %p')}</i>"
+                        )
                         group_msg = f"{flag_tg} {app_em} +{masked}"
                         user_kb   = InlineKeyboardMarkup([[btn_copy]])
                         group_kb  = InlineKeyboardMarkup([
@@ -1813,8 +1884,13 @@ async def monitor_loop(app):
                              InlineKeyboardButton(" CHANNEL", url=channel_url,
                                 api_kwargs={"icon_custom_emoji_id": "6215074610845585917", "style": "primary"})]])
 
-                        try: await app.bot.send_message(details["uid"], user_msg, parse_mode="HTML", reply_markup=user_kb)
-                        except Exception: pass
+                        try:
+                            await app.bot.send_message(details["uid"], user_msg, parse_mode="HTML", reply_markup=user_kb)
+                        except Exception:
+                            try:   # premium emoji refused -> retry with plain emoji
+                                await app.bot.send_message(details["uid"], _plain_html(user_msg), parse_mode="HTML", reply_markup=user_kb)
+                            except Exception:
+                                pass
                         # (group posting is done ONLY by the forwarder bot, see otp_feed_loop)
                         save_data(paid_data, PAID_SMS_FILE)
 
@@ -2019,7 +2095,7 @@ def live_traffic_keyboard():
 async def live_traffic_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if is_user_banned(uid):
-        await update.message.reply_text("🚫 YOU ARE BANNED 🚫", reply_markup=main_keyboard(uid))
+        await update.message.reply_text(banned_text(uid), reply_markup=main_keyboard(uid))
         return
     await update.message.reply_text(build_live_traffic_text(), parse_mode="HTML", reply_markup=live_traffic_keyboard())
 
@@ -2350,7 +2426,7 @@ async def fast_allocate_number(query, context, range_text, sid):
     uid = query.from_user.id
 
     if is_user_banned(uid):
-        await query.message.edit_text("🚫 YOU ARE BANNED 🚫")
+        await query.message.edit_text(banned_text(uid))
         return
 
     count = get_numbers_per_request()
@@ -2444,7 +2520,7 @@ async def process_auto_number(update, context, range_text):
     chat_id = update.effective_chat.id
 
     if is_user_banned(uid):
-        await context.bot.send_message(chat_id=chat_id, text="🚫 YOU ARE BANNED 🚫", reply_markup=main_keyboard(uid))
+        await context.bot.send_message(chat_id=chat_id, text=banned_text(uid), reply_markup=main_keyboard(uid))
         return
 
     status_msg = await context.bot.send_message(chat_id=chat_id, text="🔍 SEARCHING...")
@@ -2517,7 +2593,7 @@ async def process_numbers(update_or_query, context, range_text, count):
         chat_id = update_or_query.effective_chat.id
 
     if is_user_banned(uid):
-        await context.bot.send_message(chat_id=chat_id, text="🚫 YOU ARE BANNED 🚫", reply_markup=main_keyboard(uid))
+        await context.bot.send_message(chat_id=chat_id, text=banned_text(uid), reply_markup=main_keyboard(uid))
         return
 
     status_msg = await context.bot.send_message(chat_id=chat_id, text="🔍 SEARCHING . . .")
@@ -2600,7 +2676,7 @@ async def perform_otp_search(update, context, target_num):
     uid = str(update.effective_user.id)
 
     if is_user_banned(int(uid)):
-        await update.message.reply_text("🚫 YOU ARE BANNED 🚫", reply_markup=main_keyboard(int(uid)))
+        await update.message.reply_text(banned_text(int(uid)), reply_markup=main_keyboard(int(uid)))
         return
 
     status_msg = await update.message.reply_text("🔍 SEARCHING IN SERVER...")
@@ -2672,7 +2748,7 @@ async def refer_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
 
     if is_user_banned(uid):
-        await update.message.reply_text("🚫 YOU ARE BANNED 🚫", reply_markup=main_keyboard(uid))
+        await update.message.reply_text(banned_text(uid), reply_markup=main_keyboard(uid))
         return
 
     user_data = get_user(uid)
@@ -3057,6 +3133,7 @@ async def process_remove_balance_amount(update, context):
 async def admin_ban_user_start(update, context):
     context.user_data["admin_ban_mode"] = True
     context.user_data["admin_unban_mode"] = False
+    context.user_data.pop("ban_target", None)
     await update.message.reply_text("🚫 SEND TELEGRAM ID TO BAN USER:")
 
 async def admin_unban_user_start(update, context):
@@ -3065,11 +3142,38 @@ async def admin_unban_user_start(update, context):
     await update.message.reply_text("🔓 SEND TELEGRAM ID TO UNBAN USER:")
 
 async def process_ban_user(update, context):
-    uid_to_ban = update.message.text.strip()
-    if not uid_to_ban.isdigit():
+    text_in = update.message.text.strip()
+
+    if text_in == "❌ CANCEL":
+        context.user_data["admin_ban_mode"] = False
+        context.user_data.pop("ban_target", None)
+        await update.message.reply_text("❌ CANCELLED", reply_markup=system_config_keyboard())
+        return
+
+    # STEP 2: admin sent the reason
+    target = context.user_data.get("ban_target")
+    if target:
+        reason = "No reason given" if text_in.lower() in ("-", "skip", "/skip") else text_in[:300]
+        ban_user(target)
+        set_ban_reason(target, reason, update.effective_user.id)
+        try:
+            await context.bot.send_message(
+                int(target),
+                f"🚫 YOU HAVE BEEN BANNED\n\n📝 Reason: {reason}\n📞 Contact support if you think this is a mistake.")
+        except Exception:
+            pass
+        await update.message.reply_text(
+            f"✅ USER <code>{target}</code> BANNED!\n📝 Reason: {html.escape(reason)}",
+            parse_mode="HTML", reply_markup=system_config_keyboard())
+        context.user_data["admin_ban_mode"] = False
+        context.user_data.pop("ban_target", None)
+        return
+
+    # STEP 1: admin sent the user id
+    if not text_in.isdigit():
         await update.message.reply_text("❌ INVALID USER ID!")
         return
-    uid_to_ban_int = int(uid_to_ban)
+    uid_to_ban_int = int(text_in)
     if not user_exists(uid_to_ban_int):
         await update.message.reply_text("❌ USER NOT FOUND!")
         context.user_data["admin_ban_mode"] = False
@@ -3078,13 +3182,10 @@ async def process_ban_user(update, context):
         await update.message.reply_text("⚠️ USER IS ALREADY BANNED!")
         context.user_data["admin_ban_mode"] = False
         return
-    ban_user(uid_to_ban_int)
-    try:
-        await context.bot.send_message(uid_to_ban_int, "🚫 **YOU HAVE BEEN BANNED**\n📞 Contact support.", parse_mode="Markdown")
-    except:
-        pass
-    await update.message.reply_text(f"✅ USER `{uid_to_ban}` BANNED!", parse_mode="Markdown", reply_markup=system_config_keyboard())
-    context.user_data["admin_ban_mode"] = False
+    context.user_data["ban_target"] = str(uid_to_ban_int)
+    await update.message.reply_text(
+        "📝 SEND THE BAN REASON (the user will see it).\nSend - to skip.",
+        reply_markup=cancel_keyboard())
 
 async def process_unban_user(update, context):
     uid_to_unban = update.message.text.strip()
@@ -3097,6 +3198,7 @@ async def process_unban_user(update, context):
         context.user_data["admin_unban_mode"] = False
         return
     unban_user(uid_to_unban_int)
+    clear_ban_reason(uid_to_unban_int)
     try:
         await context.bot.send_message(uid_to_unban_int, "✅ **YOU HAVE BEEN UNBANNED!** Use /start", parse_mode="Markdown")
     except:
@@ -3109,11 +3211,111 @@ async def show_banned_users_list(update, context):
     if not banned_list:
         await update.message.reply_text("📜 NO BANNED USERS.", reply_markup=system_config_keyboard())
         return
-    text = "📜 **BANNED USER LIST**\n━━━━━━━━━━━━━━━━━━━━\n\n"
-    for i, uid in enumerate(banned_list, 1):
-        text += f"{i}. `{uid}`\n"
-    text += f"\n📊 Total: {len(banned_list)}"
-    await update.message.reply_text(text, parse_mode="Markdown", reply_markup=system_config_keyboard())
+    udb = load_data(USER_DATA_FILE)
+    reasons = load_ban_reasons()
+    lines = []
+    for i, b in enumerate(banned_list, 1):
+        rec = udb.get(str(b), {})
+        name = rec.get("full_name") or "Unknown"
+        un = rec.get("username")
+        un = f"@{un}" if un else "No username"
+        rs = (reasons.get(str(b)) or {}).get("reason") or "No reason recorded"
+        lines.append(f"{i}. ID: {b} | Name: {name} | Username: {un}\n   Reason: {rs}")
+    body = "\n\n".join(lines)
+    text = ("📜 <b>BANNED USER LIST</b>\n━━━━━━━━━━━━━━━━━━━━\n\n" + html.escape(body)
+            + f"\n\n📊 Total: {len(banned_list)}")
+    if len(text) > 3800:
+        f = io.BytesIO(("BANNED USER LIST\n\n" + body).encode("utf-8")); f.name = f"BANNED_USERS_{len(banned_list)}.txt"
+        await update.message.reply_document(document=f, caption=f"📊 Total: {len(banned_list)}", reply_markup=system_config_keyboard())
+    else:
+        await update.message.reply_text(text, parse_mode="HTML", reply_markup=system_config_keyboard())
+
+# ==================== DAILY REPORT + DB BACKUP ====================
+
+def _in_day(ts, a, b):
+    try:
+        return a <= datetime.fromisoformat(ts) < b
+    except Exception:
+        return False
+
+def build_daily_report(day_start=None):
+    now = datetime.now()
+    if day_start is None:
+        day_start = datetime(now.year, now.month, now.day)
+    day_end = day_start + timedelta(days=1)
+    users = load_data(USER_DATA_FILE)
+    stats = load_stats()
+    total_users = len(users)
+    new_users = sum(1 for u in users.values() if _in_day(u.get("joined_at"), day_start, day_end))
+    total_bal = sum(float(u.get("balance", 0) or 0) for u in users.values())
+    t_n = t_o = active = 0
+    per_user = []
+    for uid_s, st in stats.items():
+        n = sum(1 for t in st.get("numbers_taken", []) if _in_day(t, day_start, day_end))
+        o = sum(1 for t in st.get("otps_received", []) if _in_day(t, day_start, day_end))
+        t_n += n; t_o += o
+        if n or o: active += 1
+        if o: per_user.append((uid_s, o))
+    top = sorted(per_user, key=lambda x: -x[1])[:5]
+    wcnt = {"pending": 0, "approved": 0, "rejected": 0}
+    wamt = 0.0
+    for r in load_withdraw_requests().values():
+        if _in_day(r.get("timestamp"), day_start, day_end):
+            st_ = r.get("status", "pending")
+            wcnt[st_] = wcnt.get(st_, 0) + 1
+            if st_ == "approved":
+                wamt += float(r.get("amount", 0) or 0)
+    ln = "━━━━━━━━━━━━━━━━━━━━"
+    msg = (f"📈 <b>DAILY REPORT</b> — {day_start.strftime('%d %b %Y')}\n{ln}\n\n"
+           f"👥 <b>USERS</b>\n• Total: {total_users}\n• New today: {new_users}\n"
+           f"• Active today: {active}\n• Banned: {len(load_banned_users())}\n\n"
+           f"📱 Numbers taken: {t_n}\n🔑 OTPs received: {t_o}\n\n"
+           f"💸 <b>WITHDRAWALS</b>\n• Pending: {wcnt.get('pending', 0)}\n"
+           f"• Approved: {wcnt.get('approved', 0)} ({wamt:.2f} BDT)\n"
+           f"• Rejected: {wcnt.get('rejected', 0)}\n\n"
+           f"💰 Total user balance: {total_bal:.2f} BDT")
+    if top:
+        msg += f"\n\n🏆 <b>TOP USERS (OTP)</b>\n"
+        for i, (u, c) in enumerate(top, 1):
+            nm = users.get(u, {}).get("full_name") or users.get(u, {}).get("username") or f"User {u}"
+            msg += f"{i}. {html.escape(str(nm))} — {c}\n"
+    return msg.rstrip()
+
+def make_backup_zip():
+    import zipfile
+    files = [USER_DATA_FILE, PAID_SMS_FILE, STATS_FILE, REFERRAL_DATA_FILE, BANNED_USERS_FILE,
+             BAN_REASONS_FILE, WITHDRAW_DATA_FILE, ACTIVITY_LOGS_FILE, DATA_RANGE_FILE, SETTINGS_FILE]
+    buf = io.BytesIO()
+    n = 0
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for fpath in files:
+            if os.path.exists(fpath):
+                z.write(fpath, os.path.basename(fpath)); n += 1
+    size = len(buf.getvalue())
+    buf.seek(0)
+    buf.name = f"backup_{datetime.now().strftime('%Y-%m-%d_%H-%M')}.zip"
+    return buf, n, size
+
+async def daily_report_loop(app):
+    """Every midnight (server time): send yesterday's report to admins + a DB backup to the owner."""
+    while True:
+        try:
+            now = datetime.now()
+            nxt = datetime(now.year, now.month, now.day) + timedelta(days=1, seconds=5)
+            await asyncio.sleep(max(1, (nxt - now).total_seconds()))
+            ystart = datetime(nxt.year, nxt.month, nxt.day) - timedelta(days=1)
+            report = build_daily_report(ystart)
+            for aid in get_admin_ids():
+                try: await app.bot.send_message(int(aid), report, parse_mode="HTML")
+                except Exception: pass
+            buf, n, size = make_backup_zip()
+            if size <= 49 * 1024 * 1024:
+                try:
+                    await app.bot.send_document(ADMIN_ID, document=buf, caption=f"💾 Auto backup — {n} files")
+                except Exception: pass
+        except Exception as e:
+            print(f"daily_report_loop error: {e}")
+            await asyncio.sleep(60)
 
 # ==================== MESSAGE HANDLER SECTION ====================
 
@@ -3302,7 +3504,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Ban check
     if not is_admin(uid) and is_user_banned(uid):
-        await update.message.reply_text("🚫 YOU ARE BANNED 🚫", reply_markup=main_keyboard(uid))
+        await update.message.reply_text(banned_text(uid), reply_markup=main_keyboard(uid))
         return
 
     # Cancel
@@ -3518,6 +3720,82 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if text == "📈 DAILY REPORT" and is_admin(uid):
+        await update.message.reply_text(build_daily_report(), parse_mode="HTML", reply_markup=admin_main_keyboard())
+        return
+
+    if text == "💾 DB BACKUP" and is_admin(uid):
+        if int(uid) != int(ADMIN_ID):
+            await update.message.reply_text("🔒 Only the main admin can download the backup.", reply_markup=admin_main_keyboard())
+            return
+        buf, n, size = make_backup_zip()
+        if size > 49 * 1024 * 1024:
+            await update.message.reply_text("❌ Backup is larger than Telegram's 50 MB limit.", reply_markup=admin_main_keyboard())
+        else:
+            await update.message.reply_document(document=buf, caption=f"💾 DB Backup — {n} files ({size/1024:.0f} KB)", reply_markup=admin_main_keyboard())
+        return
+
+    if text == "🔍 USER SEARCH" and is_admin(uid):
+        context.user_data["mode"] = "user_search"
+        await update.message.reply_text("🔍 SEND TELEGRAM ID, @USERNAME OR NAME:", reply_markup=cancel_keyboard())
+        return
+
+    if context.user_data.get("mode") == "user_search" and is_admin(uid):
+        context.user_data["mode"] = None
+        q = text.strip().lstrip("@").lower()
+        udb = load_data(USER_DATA_FILE)
+        matches = []
+        if q.isdigit() and q in udb:
+            matches = [q]
+        elif q:
+            for u_, rec in udb.items():
+                un_ = (rec.get("username") or "").lower()
+                fn_ = (rec.get("full_name") or "").lower()
+                if q in un_ or q in fn_ or (q.isdigit() and q in u_):
+                    matches.append(u_)
+        matches = matches[:10]
+        if not matches:
+            await update.message.reply_text(
+                "❌ NO USER FOUND.\n(Names/usernames are saved after a user interacts with the bot.)",
+                reply_markup=user_management_keyboard())
+            return
+        if len(matches) == 1:
+            t_ = matches[0]
+            rec = udb.get(t_, {})
+            st_ = get_user_stats(t_)
+            banned = is_user_banned(t_)
+            status = "🚫 BANNED" + (f" — {html.escape(get_ban_reason(t_))}" if get_ban_reason(t_) else "") if banned else "✅ Active"
+            un_ = rec.get("username")
+            joined = rec.get("joined_at", "")[:10]
+            card = (
+                f"🔍 <b>USER FOUND</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+                f"🆔 ID: <code>{t_}</code>\n"
+                f"🏷️ Name: {html.escape(rec.get('full_name') or 'Unknown')}\n"
+                f"🔗 Username: {('@' + html.escape(un_)) if un_ else 'No username'}\n"
+                f"💰 Balance: {float(rec.get('balance', 0) or 0):.2f} BDT\n"
+                f"👥 Referrals: {rec.get('referral_count', 0)}\n"
+                f"📱 Numbers: {st_['total_numbers']} (today {st_['today_numbers']})\n"
+                f"🔑 OTPs: {st_['total_otps']} (today {st_['today_otps']})\n"
+                + (f"📅 Joined: {joined}\n" if joined else "")
+                + f"📌 Status: {status}"
+            )
+            await update.message.reply_text(
+                card, parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("📂 CHECK ALL DATA", callback_data=f"full_logs_{t_}", style="primary")]]))
+            await update.message.reply_text("👥 User Management:", reply_markup=user_management_keyboard())
+            return
+        lines = []
+        for i_, t_ in enumerate(matches, 1):
+            rec = udb.get(t_, {})
+            un_ = rec.get("username")
+            lines.append(f"{i_}. <code>{t_}</code> | {html.escape(rec.get('full_name') or 'Unknown')} | {('@' + html.escape(un_)) if un_ else 'No username'}")
+        await update.message.reply_text(
+            f"🔍 <b>{len(matches)} USERS FOUND</b>\n━━━━━━━━━━━━━━━━━━━━\n" + "\n".join(lines)
+            + "\n\nSend the exact ID for full details.",
+            parse_mode="HTML", reply_markup=user_management_keyboard())
+        return
+
     if text == "👥 USER MANAGEMENT" and context.user_data.get("admin_mode") == "main" and is_admin(uid):
         context.user_data["user_management_mode"] = "main"
         await update.message.reply_text("👥 User Management:", reply_markup=user_management_keyboard())
@@ -3568,8 +3846,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text == "🆔 ALL USER ID" and context.user_data.get("user_management_mode") == "main" and is_admin(uid):
         users = get_all_users()
         if users:
-            content = "\n".join(f"{i}. {u}" for i, u in enumerate(users, 1))
-            f = io.BytesIO(content.encode()); f.name = f"ALL_USERS_{len(users)}.txt"
+            _udb = load_data(USER_DATA_FILE)
+            _lines = []
+            for i, u in enumerate(users, 1):
+                _rec = _udb.get(str(u), {})
+                _name = _rec.get("full_name") or "Unknown"
+                _un = _rec.get("username")
+                _un = f"@{_un}" if _un else "No username"
+                _lines.append(f"{i}. ID: {u} | Name: {_name} | Username: {_un}")
+            content = "\n".join(_lines)
+            f = io.BytesIO(content.encode("utf-8")); f.name = f"ALL_USERS_{len(users)}.txt"
             await update.message.reply_document(document=f, caption=f"👥 Total Users: {len(users)}", reply_markup=user_management_keyboard())
         else:
             await update.message.reply_text("No users found.", reply_markup=user_management_keyboard())
@@ -4204,14 +4490,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def get1number_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if is_user_banned(uid):
-        await update.message.reply_text("🚫 YOU ARE BANNED 🚫", reply_markup=main_keyboard(uid))
+        await update.message.reply_text(banned_text(uid), reply_markup=main_keyboard(uid))
         return
     await show_app_selection(update, context)
 
 async def searchotp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if is_user_banned(uid):
-        await update.message.reply_text("🚫 YOU ARE BANNED 🚫", reply_markup=main_keyboard(uid))
+        await update.message.reply_text(banned_text(uid), reply_markup=main_keyboard(uid))
         return
     context.user_data["mode"] = "search_otp"
     await update.message.reply_text("🔍 **ENTER THE NUMBER TO SEARCH OTP:**", parse_mode="Markdown")
@@ -4219,7 +4505,7 @@ async def searchotp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def balance_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if is_user_banned(uid):
-        await update.message.reply_text("🚫 YOU ARE BANNED 🚫", reply_markup=main_keyboard(uid))
+        await update.message.reply_text(banned_text(uid), reply_markup=main_keyboard(uid))
         return
     balance = get_user(uid)['balance']
     await update.message.reply_text(f"💰 BALANCE: `{format_balance(balance)} BDT`", parse_mode="Markdown", reply_markup=main_keyboard(uid))
@@ -4227,7 +4513,7 @@ async def balance_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if is_user_banned(uid):
-        await update.message.reply_text("🚫 YOU ARE BANNED 🚫", reply_markup=main_keyboard(uid))
+        await update.message.reply_text(banned_text(uid), reply_markup=main_keyboard(uid))
         return
     user_data = get_user(uid)
     stats = get_user_stats(uid)
@@ -4247,14 +4533,14 @@ async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def refer_command_slash(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if is_user_banned(uid):
-        await update.message.reply_text("🚫 YOU ARE BANNED 🚫", reply_markup=main_keyboard(uid))
+        await update.message.reply_text(banned_text(uid), reply_markup=main_keyboard(uid))
         return
     await refer_command(update, context)
 
 async def leaderboard_command_slash(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if is_user_banned(uid):
-        await update.message.reply_text("🚫 YOU ARE BANNED 🚫", reply_markup=main_keyboard(uid))
+        await update.message.reply_text(banned_text(uid), reply_markup=main_keyboard(uid))
         return
     await leaderboard_command(update, context)
 
@@ -4527,7 +4813,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
 
     if not is_admin(uid) and is_user_banned(uid):
-        await query.edit_message_text("🚫 YOU ARE BANNED 🚫")
+        await query.edit_message_text(banned_text(uid))
         return
 
     # Admin support reply button.
@@ -4856,6 +5142,7 @@ async def post_init(application):
     asyncio.create_task(monitor_loop(application))
     asyncio.create_task(otp_feed_loop(application))
     asyncio.create_task(_bg_refresh_ranges())
+    asyncio.create_task(daily_report_loop(application))
 
 async def post_shutdown(application):
     await client_async.aclose()
@@ -4876,6 +5163,7 @@ def main():
         .build()
     )
 
+    app.add_handler(TypeHandler(Update, track_user_info), group=-1)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("get1number", get1number_command))
     app.add_handler(CommandHandler("searchotp", searchotp_command))
