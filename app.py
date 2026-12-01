@@ -427,6 +427,33 @@ WELCOME_MESSAGE = """✨ <b>𝗪𝗘𝗟𝗖𝗢𝗠𝗘 𝗧𝗢 𝗧𝗢𝗣 �
 🚀 আমাদের নাম্বার বট ব্যবহার করার জন্য ধন্যবাদ 🚀"""
 
 
+DEFAULT_BUTTON_PROMPT = "🔹 <b>নিচের বাটনগুলো ব্যবহার করুন:</b>"
+
+def get_welcome_message():
+    return load_settings().get("welcome_message") or WELCOME_MESSAGE
+
+def get_button_prompt():
+    return load_settings().get("button_prompt") or DEFAULT_BUTTON_PROMPT
+
+def render_user_text(tpl, user):
+    """Fill {name} / {id} placeholders in an admin-written message."""
+    name = html.escape(getattr(user, "first_name", "") or "") if user else ""
+    uid_ = str(getattr(user, "id", "")) if user else ""
+    return tpl.replace("{name}", name).replace("{id}", uid_)
+
+async def send_button_prompt(bot, chat_id, uid):
+    try:
+        await bot.send_message(chat_id, get_button_prompt(), parse_mode="HTML", reply_markup=main_keyboard(uid))
+    except Exception:
+        await bot.send_message(chat_id, DEFAULT_BUTTON_PROMPT, parse_mode="HTML", reply_markup=main_keyboard(uid))
+
+async def send_welcome_and_menu(bot, chat_id, user):
+    try:
+        await bot.send_message(chat_id, render_user_text(get_welcome_message(), user), parse_mode="HTML")
+    except Exception:
+        await bot.send_message(chat_id, WELCOME_MESSAGE, parse_mode="HTML")
+    await send_button_prompt(bot, chat_id, user.id)
+
 # ==================== OTP RATE CONFIGURATION ====================
 OTP_RATE = 0.20
 
@@ -1255,28 +1282,87 @@ def make_reply_btn(text, emoji_id=None, style=None):
         api_kwargs=api_kwargs if api_kwargs else None
     )
 
-def main_keyboard(user_id):
-    keyboard = [
-        [
-            make_reply_btn("📞 GET NUMBER",     emoji_id="5228843986747147814", style="success"),
-            make_reply_btn("🔑 GET 2FA",        emoji_id="5296369303661067030", style="primary")
-        ],
-        [
-            make_reply_btn("👤 PROFILE",        emoji_id="5422444280473998663", style="primary"),
-            make_reply_btn("🏆 LEADERBOARD",    emoji_id="5228875876879318811", style="danger")
-        ],
-        [
-            make_reply_btn("📊 LIVE TRAFFIC",   style="primary"),
-            make_reply_btn("💬 SUPPORT",        emoji_id="5267294466716244344", style="danger")
-        ],
+# ---------- Button Manager: main-menu buttons are stored in settings["main_buttons"] ----------
+MAIN_BTN_CANON = {
+    "get_number":   "📞 GET NUMBER",
+    "get_2fa":      "🔑 GET 2FA",
+    "profile":      "👤 PROFILE",
+    "leaderboard":  "🏆 LEADERBOARD",
+    "live_traffic": "📊 LIVE TRAFFIC",
+    "support":      "💬 SUPPORT",
+    "admin_panel":  "👑 ADMIN PANEL",
+}
+
+def default_main_buttons():
+    return [
+        {"id": "get_number",   "label": "📞 GET NUMBER",   "action": "get_number",   "emoji": "5228843986747147814", "style": "success", "visible": True, "admin_only": False},
+        {"id": "get_2fa",      "label": "🔑 GET 2FA",      "action": "get_2fa",      "emoji": "5296369303661067030", "style": "primary", "visible": True, "admin_only": False},
+        {"id": "profile",      "label": "👤 PROFILE",      "action": "profile",      "emoji": "5422444280473998663", "style": "primary", "visible": True, "admin_only": False},
+        {"id": "leaderboard",  "label": "🏆 LEADERBOARD",  "action": "leaderboard",  "emoji": "5228875876879318811", "style": "danger",  "visible": True, "admin_only": False},
+        {"id": "live_traffic", "label": "📊 LIVE TRAFFIC", "action": "live_traffic", "emoji": None,                  "style": "primary", "visible": True, "admin_only": False},
+        {"id": "support",      "label": "💬 SUPPORT",      "action": "support",      "emoji": "5267294466716244344", "style": "danger",  "visible": True, "admin_only": False},
+        {"id": "admin_panel",  "label": "👑 ADMIN PANEL",  "action": "admin_panel",  "emoji": "5350396951407895212", "style": "primary", "visible": True, "admin_only": True},
     ]
 
-    if is_admin(user_id):
-        keyboard.append([
-            make_reply_btn("👑 ADMIN PANEL", emoji_id="5350396951407895212", style="primary")
-        ])
+def get_main_buttons(settings=None):
+    st = settings if settings is not None else load_settings()
+    cfg = st.get("main_buttons")
+    if isinstance(cfg, list) and cfg and all(isinstance(b, dict) and b.get("label") for b in cfg):
+        out = []
+        for n, b in enumerate(cfg):
+            b = dict(b)
+            b.setdefault("id", f"b{n}")
+            b.setdefault("visible", True)
+            b.setdefault("admin_only", False)
+            out.append(b)
+        return out
+    return default_main_buttons()
 
-    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+def main_keyboard(user_id):
+    admin = is_admin(user_id)
+    def _build(cfg):
+        out = []
+        for b in cfg:
+            if not b.get("visible", True):
+                continue
+            if (b.get("admin_only") or b.get("action") == "admin_panel") and not admin:
+                continue
+            out.append(make_reply_btn(b["label"], emoji_id=b.get("emoji") or None, style=b.get("style") or None))
+        return out
+    btns = _build(get_main_buttons())
+    if not btns:                       # never leave users without a keyboard
+        btns = _build(default_main_buttons())
+    rows = [btns[k:k + 2] for k in range(0, len(btns), 2)]
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+
+def resolve_main_button(text, uid):
+    """Map a customised main-menu label back to its built-in action (or a custom button)."""
+    for b in get_main_buttons():
+        if b.get("label") != text:
+            continue
+        if not b.get("visible", True):
+            return None
+        if (b.get("admin_only") or b.get("action") == "admin_panel") and not is_admin(uid):
+            return None
+        act = b.get("action")
+        if act in MAIN_BTN_CANON:
+            canon = MAIN_BTN_CANON[act]
+            return ("canon", canon) if canon != text else None
+        if act in ("text", "url"):
+            return ("custom", b)
+    return None
+
+async def send_custom_button(update, btn):
+    content = btn.get("content", "") or "-"
+    if btn.get("action") == "url":
+        try:
+            await update.message.reply_text(
+                "🔗 Tap the button below:",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(str(btn["label"])[:60], url=content)]]))
+            return
+        except Exception:
+            pass
+    await update.message.reply_text(content)
 
 def account_keyboard():
     """Keyboard for account-related actions grouped under one main-menu button."""
@@ -1307,6 +1393,8 @@ def admin_main_keyboard():
         [make_reply_btn("⏳ PENDING WITHDRAWALS", emoji_id="6217721388736712699", style="danger")],
         [make_reply_btn("📈 DAILY REPORT",        emoji_id="5231200819986047254", style="primary"),
          make_reply_btn("💾 DB BACKUP",           emoji_id="5375338737028841420", style="success")],
+        [make_reply_btn("📥 RESTORE BACKUP",      emoji_id="5375338737028841420", style="danger"),
+         make_reply_btn("🎛️ BUTTON MANAGER",     emoji_id="5341715473882955310", style="success")],
         [make_reply_btn("🔙 BACK TO MAIN",         emoji_id="5267490665117275176", style="primary")]
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
@@ -1343,7 +1431,10 @@ def bot_settings_keyboard():
          make_reply_btn("📢 FORCE JOIN SYSTEM", emoji_id="5282843764451195532", style="success")],
         [make_reply_btn("🆔 SET OTP CHAT ID",    emoji_id="5231200819986047254", style="primary"),
          make_reply_btn("⚙️ STEX CONFIG",       emoji_id="5350396951407895212", style="success")],
-        [make_reply_btn("🔢 SET NUMBER COUNT",   emoji_id="5341715473882955310", style="primary")],
+        [make_reply_btn("🔢 SET NUMBER COUNT",   emoji_id="5341715473882955310", style="primary"),
+         make_reply_btn("💰 SET OTP RATE",       emoji_id="6233367447789899509", style="success")],
+        [make_reply_btn("👋 SET WELCOME MESSAGE", emoji_id="5341715473882955310", style="primary"),
+         make_reply_btn("🔹 SET MENU TEXT",       style="success")],
         [make_reply_btn("🔙 BACK TO ADMIN",      emoji_id="5267490665117275176", style="danger")]
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
@@ -2966,7 +3057,7 @@ async def process_withdraw_cancel(update: Update, context: ContextTypes.DEFAULT_
     context.user_data["temp_withdraw"] = None
     context.user_data["withdraw_mode"] = None
     await query.message.edit_text("❌ WITHDRAW CANCELLED")
-    await context.bot.send_message(uid, "🔹 PLEASE USE THE BUTTONS BELOW:", reply_markup=main_keyboard(uid))
+    await send_button_prompt(context.bot, uid, uid)
 
 # ==================== ADMIN PANEL - WITHDRAW APPROVAL ====================
 
@@ -3316,7 +3407,8 @@ def build_daily_report(day_start=None):
 def make_backup_zip():
     import zipfile
     files = [USER_DATA_FILE, PAID_SMS_FILE, STATS_FILE, REFERRAL_DATA_FILE, BANNED_USERS_FILE,
-             BAN_REASONS_FILE, WITHDRAW_DATA_FILE, ACTIVITY_LOGS_FILE, DATA_RANGE_FILE, SETTINGS_FILE]
+             BAN_REASONS_FILE, WITHDRAW_DATA_FILE, ACTIVITY_LOGS_FILE, DATA_RANGE_FILE, SETTINGS_FILE,
+             FEED_SEEN_FILE]
     buf = io.BytesIO()
     n = 0
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -3327,6 +3419,130 @@ def make_backup_zip():
     buf.seek(0)
     buf.name = f"backup_{datetime.now().strftime('%Y-%m-%d_%H-%M')}.zip"
     return buf, n, size
+
+# ---------- RESTORE BACKUP ----------
+RESTORE_FILES = [USER_DATA_FILE, PAID_SMS_FILE, STATS_FILE, REFERRAL_DATA_FILE, BANNED_USERS_FILE,
+                 BAN_REASONS_FILE, WITHDRAW_DATA_FILE, ACTIVITY_LOGS_FILE, DATA_RANGE_FILE, SETTINGS_FILE,
+                 FEED_SEEN_FILE]
+RESTORE_MAX_DOWNLOAD = 20 * 1024 * 1024      # Telegram Bot API getFile limit
+RESTORE_MAX_UNZIPPED = 150 * 1024 * 1024     # zip-bomb guard
+
+def restore_cancel_keyboard():
+    return ReplyKeyboardMarkup([[make_reply_btn("❌ CANCEL", emoji_id="5420130255174145507", style="danger")]],
+                               resize_keyboard=True)
+
+def _restore_from_bytes(raw, filename):
+    """Validate everything first, then write. All-or-nothing. Returns (ok, message, restored_names, users_count)."""
+    import zipfile, shutil
+    global _settings_cache
+    allowed = {os.path.basename(f) for f in RESTORE_FILES}
+    found = {}   # basename -> parsed json
+    try:
+        if zipfile.is_zipfile(io.BytesIO(raw)):
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                infos = [i for i in z.infolist() if not i.is_dir()]
+                if sum(i.file_size for i in infos) > RESTORE_MAX_UNZIPPED:
+                    return False, "Zip is too large after unpacking.", [], 0
+                for i in infos:
+                    base = os.path.basename(i.filename)
+                    if base not in allowed:
+                        continue
+                    try:
+                        found[base] = json.loads(z.read(i).decode("utf-8-sig"))
+                    except Exception:
+                        return False, f"{base} inside the zip is not valid JSON. Nothing was restored.", [], 0
+        else:
+            base = os.path.basename(filename or "")
+            if base not in allowed:
+                return False, "Send the backup .zip, or one of: " + ", ".join(sorted(allowed)), [], 0
+            try:
+                found[base] = json.loads(raw.decode("utf-8-sig"))
+            except Exception:
+                return False, f"{base} is not valid JSON. Nothing was restored.", [], 0
+    except zipfile.BadZipFile:
+        return False, "This zip file is corrupted.", [], 0
+
+    if not found:
+        return False, "No bot data files were found in this upload.", [], 0
+    if USER_DATA_FILE in found and not isinstance(found[USER_DATA_FILE], dict):
+        return False, "users.json has the wrong format. Nothing was restored.", [], 0
+    if BANNED_USERS_FILE in found and not isinstance(found[BANNED_USERS_FILE], list):
+        return False, "banned_users.json has the wrong format. Nothing was restored.", [], 0
+    for k, v in found.items():
+        if not isinstance(v, (dict, list)):
+            return False, f"{k} has the wrong format. Nothing was restored.", [], 0
+
+    # safety copy of the CURRENT data, so a wrong upload can be undone
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    safe_dir = f"pre_restore_{stamp}"
+    try:
+        os.makedirs(safe_dir, exist_ok=True)
+        for f in RESTORE_FILES:
+            if os.path.exists(f):
+                shutil.copy2(f, os.path.join(safe_dir, os.path.basename(f)))
+        olds = sorted(d for d in os.listdir(".") if d.startswith("pre_restore_") and os.path.isdir(d))
+        for d in olds[:-5]:
+            shutil.rmtree(d, ignore_errors=True)
+    except Exception as e:
+        print(f"pre-restore copy failed: {e}")
+
+    restored = []
+    for f in RESTORE_FILES:
+        base = os.path.basename(f)
+        if base not in found:
+            continue
+        tmp = f + ".restore_tmp"
+        with open(tmp, "w") as fh:
+            json.dump(found[base], fh, indent=4)
+        os.replace(tmp, f)
+        restored.append(base)
+
+    if os.path.basename(SETTINGS_FILE) in found:
+        _settings_cache = None          # force settings to reload from the restored file
+    try:
+        _ranges_cache["updated_at"] = 0
+    except Exception:
+        pass
+    users_count = len(found.get(USER_DATA_FILE, {})) if USER_DATA_FILE in found else 0
+    return True, safe_dir, restored, users_count
+
+async def do_restore(update, context):
+    uid = update.effective_user.id
+    msg = update.message
+    if int(uid) not in get_owner_ids():
+        context.user_data.pop("restore_mode", None)
+        await msg.reply_text("🔒 Only the main admin can restore a backup.", reply_markup=admin_main_keyboard())
+        return
+    doc = msg.document
+    if not doc:
+        await msg.reply_text("📥 Please send the backup <b>.zip</b> file as a document.", parse_mode="HTML",
+                             reply_markup=restore_cancel_keyboard())
+        return
+    if doc.file_size and doc.file_size > RESTORE_MAX_DOWNLOAD:
+        await msg.reply_text("❌ File is larger than 20 MB (Telegram bot download limit).",
+                             reply_markup=restore_cancel_keyboard())
+        return
+    status = await msg.reply_text("⏳ Restoring data, please wait...")
+    try:
+        tg_file = await context.bot.get_file(doc.file_id)
+        raw = bytes(await tg_file.download_as_bytearray())
+        ok, info, restored, ucount = await asyncio.to_thread(_restore_from_bytes, raw, doc.file_name or "")
+    except Exception as e:
+        print(f"restore error: {e}")
+        await status.edit_text("❌ Restore failed while reading the file. Nothing was changed.")
+        return
+    context.user_data.pop("restore_mode", None)
+    if not ok:
+        await status.edit_text(f"❌ {info}")
+        await msg.reply_text("Restore cancelled.", reply_markup=admin_main_keyboard())
+        return
+    lines = "\n".join(f"• {n}" for n in restored)
+    extra = f"\n👥 Users restored: <b>{ucount}</b>" if ucount else ""
+    await status.edit_text(
+        f"✅ <b>BACKUP RESTORED</b>\n\n{lines}{extra}\n\n"
+        f"🛟 Old data was saved in folder <code>{html.escape(info)}</code>.",
+        parse_mode="HTML")
+    await msg.reply_text("✅ Done. All user data is back.", reply_markup=admin_main_keyboard())
 
 async def daily_report_loop(app):
     """Every midnight (server time): send yesterday's report to admins + a DB backup to the owner."""
@@ -3492,14 +3708,287 @@ async def handle_broadcast_media(update, context):
     """Photo / video / voice / document / audio / GIF / sticker sent by the admin while in broadcast mode."""
     if not update.message or not update.effective_user:
         return
+    if is_admin(update.effective_user.id) and context.user_data.get("restore_mode"):
+        await do_restore(update, context)
+        return
     if is_admin(update.effective_user.id) and context.user_data.get("broadcast_mode"):
         await do_broadcast(update, context)
+
+# ==================== BUTTON MANAGER (admin) ====================
+
+def _bm_save(cfg):
+    st = load_settings()
+    st["main_buttons"] = cfg
+    save_settings(st)
+
+def _bm_find(cfg, bid):
+    for n, b in enumerate(cfg):
+        if b.get("id") == bid:
+            return n, b
+    return None, None
+
+def _bm_label_taken(cfg, label, except_id=None):
+    return any(b.get("id") != except_id and str(b.get("label", "")).strip().lower() == label.strip().lower() for b in cfg)
+
+def bm_list_keyboard(cfg):
+    rows = [[make_reply_btn(f"{'🟢' if b.get('visible', True) else '🔴'} {b['label']}", style=b.get("style") or None)] for b in cfg]
+    rows.append([make_reply_btn("➕ ADD BUTTON", emoji_id="5397916757333654639", style="success"),
+                 make_reply_btn("🔄 RESET DEFAULT", style="danger")])
+    rows.append([make_reply_btn("🔙 BACK TO ADMIN", emoji_id="5267490665117275176", style="primary")])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+
+def bm_edit_keyboard(b):
+    yn = lambda v: "YES" if v else "NO"
+    rows = [
+        [make_reply_btn("✏️ RENAME BUTTON", style="primary")],
+        [make_reply_btn("😀 SET EMOJI", style="success"), make_reply_btn("🗑️ REMOVE EMOJI", style="danger")],
+        [make_reply_btn(f"🎨 STYLE: {b.get('style') or 'default'}", style="primary"),
+         make_reply_btn(f"👁️ VISIBLE: {yn(b.get('visible', True))}", style="success")],
+        [make_reply_btn(f"👑 ADMIN ONLY: {yn(b.get('admin_only'))}", style="primary")],
+        [make_reply_btn("⬆️ MOVE UP", style="primary"), make_reply_btn("⬇️ MOVE DOWN", style="primary")],
+        [make_reply_btn("🗑️ DELETE BUTTON", style="danger")],
+        [make_reply_btn("🔙 BACK TO LIST", style="primary")],
+    ]
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+
+async def _bm_show_list(update, context, note=""):
+    cfg = get_main_buttons()
+    context.user_data["bm_mode"] = "list"
+    context.user_data["bm_sel"] = None
+    yn = lambda v: "YES" if v else "NO"
+    lines = "\n".join(
+        f"{n}. {b['label']} — Vis: {yn(b.get('visible', True))} | Adm: {yn(b.get('admin_only'))} | Style: {b.get('style') or 'default'}"
+        for n, b in enumerate(cfg, 1))
+    await update.message.reply_text(
+        (note + "\n\n" if note else "") + "🎛️ BUTTON MANAGER\n\nSelect a button to edit or add a new button:\n\n" + lines,
+        reply_markup=bm_list_keyboard(cfg))
+
+async def _bm_show_edit(update, context, b, note=""):
+    context.user_data["bm_mode"] = "edit"
+    context.user_data["bm_sel"] = b["id"]
+    act = b.get("action", "")
+    if act == "url":
+        act = f"url ({b.get('content', '')})"
+    elif act == "text":
+        act = "text reply"
+    yn = lambda v: "YES" if v else "NO"
+    await update.message.reply_text(
+        (note + "\n\n" if note else "")
+        + f"Label: {b['label']}\nAction: {act}\nEmoji ID: {b.get('emoji') or 'None'}\n"
+          f"Style: {b.get('style') or 'default'}\nVisible: {yn(b.get('visible', True))}\nAdmin only: {yn(b.get('admin_only'))}",
+        reply_markup=bm_edit_keyboard(b))
+
+async def handle_button_manager(update, context, text, uid):
+    """Returns True when the message was consumed by the Button Manager."""
+    ud = context.user_data
+    mode = ud.get("bm_mode")
+
+    if text == "🎛️ BUTTON MANAGER" and ud.get("admin_mode") == "main":
+        await _bm_show_list(update, context)
+        return True
+    if not mode:
+        return False
+
+    if text == "🔙 BACK TO ADMIN":
+        ud["bm_mode"] = None
+        ud["bm_sel"] = None
+        ud["admin_mode"] = "main"
+        await update.message.reply_text("🔙 Back to admin panel.", reply_markup=admin_main_keyboard())
+        return True
+
+    cfg = get_main_buttons()
+    idx, b = _bm_find(cfg, ud.get("bm_sel"))
+
+    # ----- list screen -----
+    if mode == "list":
+        if text == "➕ ADD BUTTON":
+            ud["bm_mode"] = "add_label"
+            await update.message.reply_text("✏️ Send new button Label (name):", reply_markup=cancel_keyboard())
+            return True
+        if text == "🔄 RESET DEFAULT":
+            st = load_settings()
+            st.pop("main_buttons", None)
+            save_settings(st)
+            await _bm_show_list(update, context, "✅ Main menu reset to default.")
+            return True
+        for bb in cfg:
+            if text in (f"🟢 {bb['label']}", f"🔴 {bb['label']}"):
+                await _bm_show_edit(update, context, bb)
+                return True
+        await update.message.reply_text("Select a button from the list below.")
+        return True
+
+    # ----- button edit screen -----
+    if mode == "edit":
+        if b is None:
+            await _bm_show_list(update, context)
+            return True
+        protected = (b.get("action") == "admin_panel")
+        if "BACK TO LIST" in text:
+            await _bm_show_list(update, context)
+            return True
+        if "RENAME BUTTON" in text:
+            ud["bm_mode"] = "rename"
+            await update.message.reply_text("✏️ Send new button Label (name):", reply_markup=cancel_keyboard())
+            return True
+        if "REMOVE EMOJI" in text:
+            b["emoji"] = None
+            cfg[idx] = b; _bm_save(cfg)
+            await _bm_show_edit(update, context, b, "✅ Emoji removed.")
+            return True
+        if "SET EMOJI" in text:
+            ud["bm_mode"] = "emoji"
+            await update.message.reply_text("😀 Send the custom Emoji ID (digits only):", reply_markup=cancel_keyboard())
+            return True
+        if "STYLE:" in text:
+            order = ["success", "primary", "danger", None]
+            cur = b.get("style") or None
+            b["style"] = order[(order.index(cur) + 1) % len(order)] if cur in order else "success"
+            cfg[idx] = b; _bm_save(cfg)
+            await _bm_show_edit(update, context, b)
+            return True
+        if "VISIBLE:" in text:
+            if protected:
+                await update.message.reply_text("⚠️ The ADMIN PANEL button can't be hidden.")
+                return True
+            b["visible"] = not b.get("visible", True)
+            cfg[idx] = b; _bm_save(cfg)
+            await _bm_show_edit(update, context, b)
+            return True
+        if "ADMIN ONLY:" in text:
+            if protected:
+                await update.message.reply_text("⚠️ The ADMIN PANEL button is always admin-only.")
+                return True
+            b["admin_only"] = not b.get("admin_only", False)
+            cfg[idx] = b; _bm_save(cfg)
+            await _bm_show_edit(update, context, b)
+            return True
+        if "MOVE UP" in text or "MOVE DOWN" in text:
+            k = idx - 1 if "MOVE UP" in text else idx + 1
+            if 0 <= k < len(cfg):
+                cfg[idx], cfg[k] = cfg[k], cfg[idx]
+                _bm_save(cfg)
+                await _bm_show_edit(update, context, b, "✅ Moved.")
+            else:
+                await _bm_show_edit(update, context, b, "⚠️ Can't move further.")
+            return True
+        if "DELETE BUTTON" in text:
+            if protected:
+                await update.message.reply_text("⚠️ The ADMIN PANEL button can't be deleted.")
+                return True
+            cfg.pop(idx)
+            _bm_save(cfg)
+            await _bm_show_list(update, context, f"🗑️ Deleted: {b['label']}")
+            return True
+        await update.message.reply_text("Use the buttons below.")
+        return True
+
+    # ----- text-input screens -----
+    if mode in ("rename", "emoji"):
+        if b is None:
+            await _bm_show_list(update, context)
+            return True
+        if text == "❌ CANCEL":
+            await _bm_show_edit(update, context, b)
+            return True
+        if mode == "rename":
+            label = text.strip()
+            if not label or len(label) > 40:
+                await update.message.reply_text("❌ Label must be 1-40 characters.")
+                return True
+            if _bm_label_taken(cfg, label, b["id"]):
+                await update.message.reply_text("❌ Another button already uses this label.")
+                return True
+            b["label"] = label
+            cfg[idx] = b; _bm_save(cfg)
+            await _bm_show_edit(update, context, b, "✅ Label updated.")
+        else:
+            if not text.strip().isdigit():
+                await update.message.reply_text("❌ Digits only. Send the custom Emoji ID.")
+                return True
+            b["emoji"] = text.strip()
+            cfg[idx] = b; _bm_save(cfg)
+            await _bm_show_edit(update, context, b, "✅ Emoji updated.")
+        return True
+
+    # ----- add button wizard -----
+    if mode in ("add_label", "add_type", "add_content"):
+        if text == "❌ CANCEL":
+            ud.pop("bm_new", None)
+            await _bm_show_list(update, context)
+            return True
+        if mode == "add_label":
+            label = text.strip()
+            if not label or len(label) > 40:
+                await update.message.reply_text("❌ Label must be 1-40 characters.")
+                return True
+            if _bm_label_taken(cfg, label):
+                await update.message.reply_text("❌ A button with this label already exists.")
+                return True
+            ud["bm_new"] = {"label": label}
+            ud["bm_mode"] = "add_type"
+            await update.message.reply_text(
+                "What should this button do?",
+                reply_markup=ReplyKeyboardMarkup([
+                    [make_reply_btn("💬 TEXT REPLY", style="primary"), make_reply_btn("🔗 LINK", style="success")],
+                    [make_reply_btn("❌ CANCEL", emoji_id="5420130255174145507", style="danger")]], resize_keyboard=True))
+            return True
+        if mode == "add_type":
+            if "TEXT REPLY" in text:
+                ud["bm_new"]["action"] = "text"
+                prompt = "💬 Send the message this button should reply with:"
+            elif "LINK" in text:
+                ud["bm_new"]["action"] = "url"
+                prompt = "🔗 Send the link (https://...):"
+            else:
+                await update.message.reply_text("Choose TEXT REPLY or LINK.")
+                return True
+            ud["bm_mode"] = "add_content"
+            await update.message.reply_text(prompt, reply_markup=cancel_keyboard())
+            return True
+        if mode == "add_content":
+            new = ud.get("bm_new") or {}
+            content = text.strip()
+            if new.get("action") == "url" and not content.lower().startswith(("http://", "https://")):
+                await update.message.reply_text("❌ The link must start with http:// or https://")
+                return True
+            if not content:
+                await update.message.reply_text("❌ Content can't be empty.")
+                return True
+            cfg.append({"id": f"c{int(time.time())}", "label": new.get("label", "BUTTON"), "action": new.get("action", "text"),
+                        "content": content, "emoji": None, "style": "primary", "visible": True, "admin_only": False})
+            _bm_save(cfg)
+            ud.pop("bm_new", None)
+            await _bm_show_list(update, context, f"✅ Button added: {new.get('label')}")
+            return True
+    return False
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message:
         return
     uid = update.effective_user.id
     text = update.message.text.strip()
+
+    # ---- Restore backup mode (owner): waiting for the backup file ----
+    if is_admin(uid) and context.user_data.get("restore_mode"):
+        if text in ("❌ CANCEL", "🔙 BACK TO ADMIN", "🔙 BACK TO MAIN"):
+            context.user_data.pop("restore_mode", None)
+            await update.message.reply_text("❌ Restore cancelled.", reply_markup=admin_main_keyboard())
+        else:
+            await update.message.reply_text("📥 Please send the backup <b>.zip</b> file (as a document), or press CANCEL.",
+                                            parse_mode="HTML", reply_markup=restore_cancel_keyboard())
+        return
+
+    # ---- Button Manager (admin) + customised main-menu labels ----
+    if is_admin(uid) and await handle_button_manager(update, context, text, uid):
+        return
+    _rb = resolve_main_button(text, uid)
+    if _rb:
+        if _rb[0] == "canon":
+            text = _rb[1]
+        else:
+            await send_custom_button(update, _rb[1])
+            return
 
     # Admin support reply started from the inline REPLY USER button.
     if is_admin(uid) and context.user_data.get("support_reply_uid"):
@@ -3911,6 +4400,20 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_document(document=buf, caption=f"💾 DB Backup — {n} files ({size/1024:.0f} KB)", reply_markup=admin_main_keyboard())
         return
 
+    if text == "📥 RESTORE BACKUP" and is_admin(uid):
+        if int(uid) not in get_owner_ids():
+            await update.message.reply_text("🔒 Only the main admin can restore a backup.", reply_markup=admin_main_keyboard())
+            return
+        context.user_data["restore_mode"] = True
+        await update.message.reply_text(
+            "📥 <b>RESTORE BACKUP</b>\n\n"
+            "Send the backup <b>.zip</b> you downloaded from 💾 DB BACKUP.\n"
+            "A single file like <code>users.json</code> also works.\n\n"
+            "⚠️ Current data of the files inside the backup will be replaced "
+            "(a safety copy of the current data is kept).",
+            parse_mode="HTML", reply_markup=restore_cancel_keyboard())
+        return
+
     if text == "🔍 USER SEARCH" and is_admin(uid):
         context.user_data["mode"] = "user_search"
         await update.message.reply_text("🔍 SEND TELEGRAM ID, @USERNAME OR NAME:", reply_markup=cancel_keyboard())
@@ -4189,6 +4692,74 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         save_settings(s_)
         await update.message.reply_text(
             f"✅ <b>NUMBER COUNT SET!</b>\n<blockquote>Users now get <code>{val}</code> number(s) per request.</blockquote>",
+            parse_mode="HTML", reply_markup=bot_settings_keyboard())
+        context.user_data["bot_settings_mode"] = "main"
+        return
+
+    # ==================== SET WELCOME MESSAGE / MENU TEXT ====================
+    if text in ("👋 SET WELCOME MESSAGE", "🔹 SET MENU TEXT") and context.user_data.get("bot_settings_mode") == "main" and is_admin(uid):
+        _is_w = text == "👋 SET WELCOME MESSAGE"
+        context.user_data["bot_settings_mode"] = "set_welcome" if _is_w else "set_menu_text"
+        _cur = get_welcome_message() if _is_w else get_button_prompt()
+        await update.message.reply_text(
+            ("👋 <b>SET WELCOME MESSAGE</b>" if _is_w else "🔹 <b>SET MENU TEXT</b> (shown above the main buttons)")
+            + "\n\nSend the new text. Use Telegram's formatting (bold, italic, quote) and emoji as you like."
+            + (" <code>{name}</code> = user's name." if _is_w else " It is shown in <b>bold</b> automatically.")
+            + "\nSend <code>DEFAULT</code> to restore the original.\n\n<b>Current:</b>",
+            parse_mode="HTML", reply_markup=cancel_keyboard())
+        try:
+            await update.message.reply_text(render_user_text(_cur, update.effective_user), parse_mode="HTML")
+        except Exception:
+            await update.message.reply_text(_cur)
+        return
+
+    if context.user_data.get("bot_settings_mode") in ("set_welcome", "set_menu_text") and is_admin(uid):
+        _is_w = context.user_data["bot_settings_mode"] == "set_welcome"
+        _key = "welcome_message" if _is_w else "button_prompt"
+        s_ = load_settings()
+        if text.strip().upper() == "DEFAULT":
+            s_.pop(_key, None)
+            save_settings(s_)
+            await update.message.reply_text("✅ Restored the default text.", reply_markup=bot_settings_keyboard())
+            context.user_data["bot_settings_mode"] = "main"
+            return
+        _raw = (update.message.text_html or "").strip()
+        if not _is_w and "<b>" not in _raw:
+            _raw = f"<b>{_raw}</b>"
+        try:
+            await update.message.reply_text(render_user_text(_raw, update.effective_user), parse_mode="HTML")   # preview + validation
+        except Exception as e:
+            await update.message.reply_text(f"❌ Could not use this text: {e}\nTry again or send DEFAULT.")
+            return
+        s_[_key] = _raw
+        save_settings(s_)
+        await update.message.reply_text("✅ <b>UPDATED!</b> (preview above)", parse_mode="HTML", reply_markup=bot_settings_keyboard())
+        context.user_data["bot_settings_mode"] = "main"
+        return
+
+    # ==================== SET OTP RATE (BDT a user earns per received OTP) ====================
+    if text == "💰 SET OTP RATE" and context.user_data.get("bot_settings_mode") == "main" and is_admin(uid):
+        context.user_data["bot_settings_mode"] = "set_otp_rate"
+        _cur = load_settings().get("otp_bonus", OTP_RATE)
+        await update.message.reply_text(
+            f"💰 <b>SET OTP RATE</b>\n\n<blockquote>Current: <code>{_cur}</code> BDT per received OTP</blockquote>\n\n"
+            f"Send the new amount (e.g. <code>0.25</code>):",
+            parse_mode="HTML", reply_markup=cancel_keyboard())
+        return
+
+    if context.user_data.get("bot_settings_mode") == "set_otp_rate" and is_admin(uid):
+        try:
+            _val = float(text.strip().replace(",", "."))
+            if _val < 0 or _val > 1000:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("❌ Invalid! Send a number like 0.25 (0 - 1000).")
+            return
+        s_ = load_settings()
+        s_["otp_bonus"] = round(_val, 4)
+        save_settings(s_)
+        await update.message.reply_text(
+            f"✅ <b>OTP RATE SET!</b>\n<blockquote>Users now earn <code>{round(_val, 4)}</code> BDT per received OTP.</blockquote>",
             parse_mode="HTML", reply_markup=bot_settings_keyboard())
         context.user_data["bot_settings_mode"] = "main"
         return
@@ -4532,7 +5103,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await check_force_join(update, context):
             return
 
-    await update.message.reply_text("🔹 PLEASE USE THE BUTTONS BELOW:", reply_markup=main_keyboard(uid))
+    await send_button_prompt(context.bot, update.effective_chat.id, uid)
 
 # ==================== COMMAND HANDLERS SECTION ====================
 
@@ -4662,8 +5233,7 @@ async def fj_check_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.answer("✅ Verified!")
     try: await q.message.delete()
     except Exception: pass
-    await context.bot.send_message(q.from_user.id, WELCOME_MESSAGE, parse_mode="Markdown")
-    await context.bot.send_message(q.from_user.id, "🔹 PLEASE USE THE BUTTONS BELOW:", reply_markup=main_keyboard(q.from_user.id))
+    await send_welcome_and_menu(context.bot, q.from_user.id, q.from_user)
 
 async def _force_bind(context, chat, arg=None):
     """Attach a channel's real chat id to a configured force-join entry. Returns the entry or None."""
@@ -4852,8 +5422,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     context.user_data.clear()
-    await update.message.reply_text(WELCOME_MESSAGE, parse_mode="Markdown")
-    await update.message.reply_text("🔹 PLEASE USE THE BUTTONS BELOW:", reply_markup=main_keyboard(uid))
+    await send_welcome_and_menu(context.bot, update.effective_chat.id, update.effective_user)
 
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
