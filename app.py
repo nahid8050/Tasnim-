@@ -1435,6 +1435,9 @@ def bot_settings_keyboard():
          make_reply_btn("💰 SET OTP RATE",       emoji_id="6233367447789899509", style="success")],
         [make_reply_btn("👋 SET WELCOME MESSAGE", emoji_id="5341715473882955310", style="primary"),
          make_reply_btn("🔹 SET MENU TEXT",       style="success")],
+        [make_reply_btn("📡 OTP GROUP FEED: " + ("ON" if load_settings().get("stex_feed_enabled", True) else "OFF"),
+                        emoji_id="5341715473882955310",
+                        style="success" if load_settings().get("stex_feed_enabled", True) else "danger")],
         [make_reply_btn("🔙 BACK TO ADMIN",      emoji_id="5267490665117275176", style="danger")]
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
@@ -2335,7 +2338,7 @@ async def feed_cycle(app=None):
         if key in seen: continue
         seen[key] = 1
         fresh.append((it, num, otp_code, full_sms))
-        if not _feed["first"]:
+        if not _feed["first"] and not _feed.get("resync"):
             traffic_record(it, num, full_sms)
 
     if _feed["first"]:                       # first start: remember what exists, do not flood the group with old OTPs
@@ -2345,6 +2348,9 @@ async def feed_cycle(app=None):
         except Exception as e: print(f"OTP feed: startup report failed: {e}")
         fresh = fresh[:3]                    # proof that it works: post the 3 newest OTPs once
         gid = load_settings().get("otp_group_chat_id") or gid
+    if _feed.get("resync"):                  # feed was switched back ON: mark old items as seen, post only new ones
+        _feed["resync"] = False
+        fresh = []
     for it, num, otp_code, full_sms in reversed(fresh[:30]):          # oldest first
         try:
             service, text, kb = build_feed_card_raw(it, num, otp_code, full_sms, settings)
@@ -4790,6 +4796,22 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_force_panel(update.message.chat_id, context)
         return
 
+    # ==================== OTP GROUP FEED ON / OFF ====================
+    if text.startswith("📡 OTP GROUP FEED") and context.user_data.get("bot_settings_mode") == "main" and is_admin(uid):
+        s = load_settings()
+        s["stex_feed_enabled"] = not s.get("stex_feed_enabled", True)
+        save_settings(s)
+        if s["stex_feed_enabled"]:
+            _feed["resync"] = True      # on re-enable: skip everything that arrived while OFF (no old-OTP flood)
+        await update.message.reply_text(
+            "✅ <b>OTP GROUP FEED: " + ("ON" if s["stex_feed_enabled"] else "OFF") + "</b>\n<blockquote>"
+            + ("Panel OTPs are forwarded to the OTP group again (only new ones)."
+               if s["stex_feed_enabled"] else
+               "Nothing is posted to the OTP group now. Users still get their own OTPs in the bot.")
+            + "</blockquote>",
+            parse_mode="HTML", reply_markup=bot_settings_keyboard())
+        return
+
     # ==================== SET OTP FORWARD CHAT ID ====================
     if text == "🆔 SET OTP CHAT ID" and context.user_data.get("bot_settings_mode") == "main" and is_admin(uid):
         context.user_data["bot_settings_mode"] = "set_otp_chat_id"
@@ -4944,7 +4966,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"<blockquote>📋 ALLOWED SERVICES:\n{html.escape(services)}</blockquote>\n"
             f"<blockquote>🔗 OTP GROUP LINK: {html.escape(otp_link)}</blockquote>\n"
             f"<blockquote>📢 FORCE CHANNEL: {html.escape(str(force_ch))}</blockquote>\n"
-            f"<blockquote>📋 OTP CHAT ID: <code>{otp_chat}</code></blockquote>"
+            f"<blockquote>📋 OTP CHAT ID: <code>{otp_chat}</code></blockquote>\n"
+            f"<blockquote>📡 OTP GROUP FEED: <b>{'ON' if s.get('stex_feed_enabled', True) else 'OFF'}</b></blockquote>"
         )
         await update.message.reply_text(msg, parse_mode="HTML", reply_markup=stex_config_keyboard())
         return
