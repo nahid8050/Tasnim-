@@ -40,9 +40,6 @@ CONFIG_ADMIN_ID_2 = 8639804078   # <- second (hidden) owner's numeric Telegram I
 # VOLTX SMS panel (second panel, same API style as Stex). Can also be set from Admin > STEX CONFIG > SET VOLT KEY / URL.
 CONFIG_VOLT_API_KEY = "MIYZR6U4FR8"
 CONFIG_VOLT_BASE_URL = "https://api.2oo9.cloud/MXS47FLFX0U/tnevs/@public/api"
-# MK NETWORK panel (API v3). Leave the key empty here and set it from Admin > STEX CONFIG > SET MK KEY.
-CONFIG_MK_API_KEY = ""
-CONFIG_MK_BASE_URL = "https://mknetworkbd.com/api/v3/public"
 CONFIG_OTP_GROUP_ID = 9299219455
 CONFIG_OTP_GROUP_LINK = "https://t.me/Otp_Hub_rcv"
 # OTP FORWARDER BOT (@OTP_HUB_RCV_Group_bot): the ONLY bot that posts OTP cards into the OTP group.
@@ -271,9 +268,6 @@ def load_settings():
         "volt_enabled": True,
         "volt_api_key": os.getenv("VOLT_API_KEY", "").strip() or CONFIG_VOLT_API_KEY.strip(),
         "volt_base_url": os.getenv("VOLT_BASE_URL", CONFIG_VOLT_BASE_URL),
-        "mk_enabled": True,
-        "mk_api_key": os.getenv("MK_API_KEY", "").strip() or CONFIG_MK_API_KEY.strip(),
-        "mk_base_url": os.getenv("MK_BASE_URL", CONFIG_MK_BASE_URL),
         "panel_url": "",
         "allowed_services": ["Instagram","Facebook","WhatsApp","TikTok","Telegram","Discord","PayPal","Imo"],
         "otp_group_url": CONFIG_OTP_GROUP_LINK,
@@ -400,183 +394,6 @@ def get_panels():
         if vk and vb: out.append(("VoltX", vk, vb))
     return out
 
-# ---------- MK NETWORK panel ----------
-# API v3: header "mknetwork-key"; POST /getnum/number {"range"} -> request_id; POST /check/status {"request_ids":[..]} -> OTPs.
-# /radar is masked server-side, so real OTPs exist only for numbers THIS bot allocated (polled by request_id).
-mk_requests = {}       # normalized number -> {"rid": request_id, "ts": datetime}
-mk_seen_sms = set()    # sms ids already handed to the OTP-group feed
-mk_feed_buffer = []    # fresh MK OTP items waiting for feed_cycle
-MK_PENDING_SECONDS = 15 * 60
-
-def get_mk_panel():
-    """(api_key, base_url) of the MK panel, or None when it is OFF / not configured."""
-    st = load_settings()
-    if not st.get("mk_enabled", True): return None
-    key = str(st.get("mk_api_key", "") or "").strip()
-    base = str(st.get("mk_base_url", "") or CONFIG_MK_BASE_URL).strip().rstrip("/")
-    if _unset(key) or _unset(base): return None
-    return key, base
-
-def mk_headers(key):
-    return {"mknetwork-key": key, "Content-Type": "application/json", "Accept": "application/json",
-            "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"}
-
-mk_last_error = ""
-
-def _mk_fail(where, r=None, exc=None):
-    """Remember + print why an MK call failed (shown by the TEST MK button)."""
-    global mk_last_error
-    if exc is not None:
-        msg = f"{where}: {type(exc).__name__} {str(exc)[:80]}"
-    else:
-        try:
-            j = r.json()
-            m = str(j.get("message") or (j.get("meta") or {}).get("status") or "")[:120]
-        except Exception:
-            m = str(getattr(r, "text", "") or "")[:80].replace("\n", " ")
-        msg = f"{where}: HTTP {r.status_code} {m}".strip()
-    mk_last_error = msg
-    print("MK:", msg)
-
-async def mk_getnum(range_str, key, base):
-    global mk_last_error
-    range_str = str(range_str or "").strip()
-    if not range_str:
-        mk_last_error = "getnum: empty range (not sent)"; return None
-    try:
-        r = await client_async.post(f"{base}/getnum/number", json={"range": range_str}, headers=mk_headers(key),
-                                    timeout=httpx.Timeout(15.0, connect=5.0, read=12.0), follow_redirects=True)
-        if not 200 <= r.status_code < 300:
-            _mk_fail(f"getnum {range_str}", r)
-            if r.status_code not in (404, 422):
-                await alert_admin("mk_getnum", f"⚠️ <b>MK could not give a number</b>\n<code>{html.escape(mk_last_error)}</code>\nPress 🧪 TEST MK in STEX CONFIG for details.", every=300)
-            return None
-        data = r.json()
-        if str((data.get("meta") or {}).get("code", 200)) != "200":
-            _mk_fail(f"getnum {range_str}", r); return None
-        d = data.get("data") or {}
-        num = d.get("full_number") or d.get("number")
-        if not num or d.get("request_id") is None:
-            mk_last_error = f"getnum {range_str}: unexpected response {str(data)[:120]}"; print("MK:", mk_last_error); return None
-        n = normalize_number(num)
-        mk_requests[n] = {"rid": d.get("request_id"), "ts": datetime.now()}
-        number_panel[n] = "MK"
-        return {"number": str(num), "otp_now": False, "otp": None, "sms": None, "panel": "MK"}
-    except Exception as e:
-        _mk_fail(f"getnum {range_str}", exc=e)
-        return None
-
-async def mk_poll_otps():
-    """Poll /check/status for the MK numbers the bot handed out. -> (items, ok); items look like Stex OTP items."""
-    mk = get_mk_panel()
-    if not mk: return [], False
-    key, base = mk
-    now = datetime.now()
-    for n in [n for n, v in mk_requests.items() if (now - v["ts"]).total_seconds() > MK_PENDING_SECONDS + 120]:
-        mk_requests.pop(n, None)
-    by_rid = {v["rid"]: n for n, v in mk_requests.items() if n in active_numbers and v.get("rid") is not None}
-    if not by_rid: return [], True
-    items, rids = [], list(by_rid)
-    for i in range(0, len(rids), 100):
-        try:
-            r = await client_async.post(f"{base}/check/status", json={"request_ids": rids[i:i + 100]}, headers=mk_headers(key),
-                                        timeout=httpx.Timeout(10.0, connect=4.0), follow_redirects=True)
-            if r.status_code != 200: return items, bool(items)
-            results = ((r.json().get("data") or {}).get("results")) or []
-        except Exception:
-            return items, bool(items)
-        for res in results:
-            rid = res.get("request_id")
-            num = by_rid.get(rid) or normalize_number(res.get("number", ""))
-            if res.get("status") in ("expired", "not_found"):
-                mk_requests.pop(num, None); continue
-            msgs = res.get("messages") or []
-            if not msgs and res.get("otp_code"):
-                msgs = [{"sms_id": f"{rid}_{res['otp_code']}", "otp_code": res["otp_code"], "full_sms": res.get("full_sms")}]
-            for m in msgs:
-                text, sid = (m.get("full_sms") or m.get("otp_code") or ""), str(m.get("sms_id") or "")
-                if not text or not sid: continue
-                it = {"number": num, "message": text, "nid": "m_" + sid, "otp_id": "m_" + sid, "panel": "MK"}
-                items.append(it)
-                if sid not in mk_seen_sms:
-                    mk_seen_sms.add(sid); mk_feed_buffer.append(dict(it))
-    if len(mk_seen_sms) > 20000: mk_seen_sms.clear()
-    if len(mk_feed_buffer) > 500: del mk_feed_buffer[:-500]
-    return items, True
-
-_MK_RANGE_KEYS = ("range", "range_prefix", "prefix", "range_text", "number_range", "number_prefix", "mask", "pattern", "value", "access")
-
-def mk_item_range(it):
-    """Range string of one /access_list item. The real field name can differ from the docs, so look for it."""
-    if isinstance(it, str): return it.strip()
-    if not isinstance(it, dict): return ""
-    for k in _MK_RANGE_KEYS:
-        v = it.get(k)
-        if isinstance(v, (str, int)) and re.search(r"\d", str(v)): return str(v).strip()
-    for v in it.values():                      # last resort: any value that looks like 23276345XXX
-        if isinstance(v, (str, int)) and re.fullmatch(r"\+?\d{4,}[Xx*]*", str(v).strip()): return str(v).strip()
-    return ""
-
-async def mk_fetch_ranges(key, base):
-    """/access_list -> [{'service': 'MK Network', 'range': ...}] (idle ranges skipped). None = request failed."""
-    out, offset = [], 0
-    for _ in range(10):
-        try:
-            r = await client_async.get(f"{base}/access_list", params={"limit": 200, "offset": offset}, headers=mk_headers(key),
-                                       timeout=httpx.Timeout(8.0, connect=3.0), follow_redirects=True)
-            if r.status_code != 200: return out or None
-            d = r.json().get("data") or {}
-        except Exception:
-            return out or None
-        items = d.get("items") or []
-        for it in items:
-            rng = mk_item_range(it)
-            if not rng and it and not out: print("MK: no range field in access_list item:", str(it)[:200])
-            if rng and str(it.get("health", "")).lower() != "idle":
-                out.append({"service": "MK Network", "range": rng, "country": it.get("country"), "operator": it.get("operator")})
-        offset += len(items)
-        if not items or offset >= int((d.get("pagination") or {}).get("total") or 0): break
-    return out
-
-async def mk_test_text():
-    """whoami -> access_list -> real getnum on the first good range. Says exactly which step fails and why."""
-    mk = get_mk_panel()
-    if not mk: return "❌ MK key / URL not set (or MK is OFF)."
-    key, base = mk
-    out = [await mk_whoami_text()]
-    try:
-        r = await client_async.get(f"{base}/access_list", params={"limit": 50, "offset": 0}, headers=mk_headers(key),
-                                   timeout=httpx.Timeout(10.0, connect=4.0), follow_redirects=True)
-        if r.status_code != 200:
-            _mk_fail("access_list", r); out.append("❌ " + mk_last_error); return "\n".join(out)
-        items = (r.json().get("data") or {}).get("items") or []
-    except Exception as e:
-        _mk_fail("access_list", exc=e); out.append("❌ " + mk_last_error); return "\n".join(out)
-    good = [i for i in items if str(i.get("health", "")).lower() in ("excellent", "good")] or items
-    out.append(f"📋 access_list: {len(items)} ranges ({len([i for i in items if str(i.get('health','')).lower() in ('excellent','good')])} excellent/good)")
-    if not good:
-        out.append("⚠️ MK returned no ranges for your account."); return "\n".join(out)
-    rng = mk_item_range(good[0])
-    if not rng:
-        out.append("⚠️ Could not find the range field in an access_list item.\nKeys: " + ", ".join(map(str, good[0].keys())) + "\n" + str(good[0])[:220])
-        return "\n".join(out)
-    res = await mk_getnum(rng, key, base)
-    out.append(f"✅ getnum {rng}: +{normalize_number(res['number'])}" if res else "❌ " + (mk_last_error or f"getnum {rng}: no number"))
-    return "\n".join(out)
-
-async def mk_whoami_text():
-    mk = get_mk_panel()
-    if not mk: return "❌ MK key / URL not set (or MK is OFF)."
-    try:
-        r = await client_async.get(f"{mk[1]}/whoami", headers=mk_headers(mk[0]), timeout=httpx.Timeout(8.0, connect=3.0), follow_redirects=True)
-        j = r.json()
-    except Exception as e:
-        return f"❌ MK not reachable: {type(e).__name__}"
-    if r.status_code == 200:
-        u = (j.get("data") or {}).get("user") or {}
-        return f"✅ MK connected | {u.get('full_name', '')} | balance {u.get('balance', '?')} | API {u.get('api_access', '?')}"
-    return f"❌ MK error {r.status_code}: {str(j.get('message', ''))[:100]}"
-
 def _note_range_panel(items, pname):
     for obj in items or []:
         rng = obj if isinstance(obj, str) else (obj.get("range") or obj.get("prefix") or obj.get("range_text") or obj.get("value") or "") if isinstance(obj, dict) else ""
@@ -602,11 +419,6 @@ async def fetch_all_otps():
                 for k in ("nid", "otp_id"):
                     if d.get(k): d[k] = f"{pname[0].lower()}_{d[k]}"
             allotps.append(d)
-    if get_mk_panel():
-        try: mk_items, mk_ok = await mk_poll_otps()
-        except Exception: mk_items, mk_ok = [], False
-        if mk_ok:
-            any_ok = True; allotps.extend(mk_items)
     return allotps if any_ok else None
 
 # ==================== WELCOME MESSAGE CONFIGURATION ====================
@@ -742,7 +554,7 @@ def get_platform_icon(platform_name):
 
 def get_clean_app_name(raw):
     n = raw.lower().strip()
-    for k, v in [("mk network","MK Network"),("facebook","Facebook"),("instagram","Instagram"),("whatsapp","WhatsApp"),
+    for k, v in [("facebook","Facebook"),("instagram","Instagram"),("whatsapp","WhatsApp"),
                   ("tiktok","TikTok"),("paypal","PayPal"),("telegram","Telegram"),
                   ("discord","Discord"),("imo","Imo")]:
         if k in n: return v
@@ -780,13 +592,6 @@ async def fetch_top55_ranges_by_app():
                     any_ok = True
                     got.extend(items)
                     _note_range_panel(items, pname)
-        _mk = get_mk_panel()
-        if _mk:
-            mk_items = await mk_fetch_ranges(*_mk)
-            if mk_items is not None:
-                any_ok = True
-                got.extend(mk_items)
-                _note_range_panel(mk_items, "MK")
         if any_ok:
             ranges_list = got
             break
@@ -1644,11 +1449,6 @@ def stex_config_keyboard():
          make_reply_btn("🌐 SET VOLT URL",         emoji_id="5253742260054409879", style="primary")],
         [make_reply_btn("⚡ VOLT PANEL: " + ("ON" if load_settings().get("volt_enabled", True) else "OFF"),
                         emoji_id="5341715473882955310", style="success" if load_settings().get("volt_enabled", True) else "danger")],
-        [make_reply_btn("🔑 SET MK KEY",           emoji_id="5397916757333654639", style="success"),
-         make_reply_btn("🌐 SET MK URL",           emoji_id="5253742260054409879", style="primary")],
-        [make_reply_btn("🟣 MK PANEL: " + ("ON" if load_settings().get("mk_enabled", True) else "OFF"),
-                        emoji_id="5341715473882955310", style="success" if load_settings().get("mk_enabled", True) else "danger"),
-         make_reply_btn("🧪 TEST MK", emoji_id="5341715473882955310", style="primary")],
         [make_reply_btn("🔄 AUTO ADD SERVICES: " + ("ON" if load_settings().get("auto_add_services", True) else "OFF"),
                         emoji_id="5341715473882955310", style="primary")],
         [make_reply_btn("🔙 BACK TO BOT SETTINGS", emoji_id="5267490665117275176", style="danger")]
@@ -2491,13 +2291,12 @@ async def feed_fix_group(bad_gid, err):
 
 async def feed_cycle(app=None):
     settings = load_settings()
-    if not settings.get("stex_feed_enabled", True):
-        mk_feed_buffer.clear(); return
+    if not settings.get("stex_feed_enabled", True): return
     gid = settings.get("otp_group_chat_id") or OTP_GROUP_ID
     # 1) realtime hits (/console) are the live feed; 2) /success-otp only if console is down or carries no OTP text
     #    Every enabled panel (Stex + VoltX) is read.
     usable, src, probs, items = [], [], [], None
-    if not get_panels() and not get_mk_panel(): return              # no panel configured yet
+    if not get_panels(): return              # no panel configured yet
     for pname, pkey, pbase in get_panels():
         urls, headers = get_api_urls(pbase), get_api_headers(pkey)
         p_items, p_prob_c = await _feed_get("console", urls, headers)
@@ -2512,14 +2311,9 @@ async def feed_cycle(app=None):
         for _k, _i in p_src: _i["_panel"] = pname
         if p_prob: probs.append(f"{pname}: {p_prob}")
         usable += p_usable; src += p_src
-    _mk_new = []
-    while mk_feed_buffer: _mk_new.append(mk_feed_buffer.pop(0))
-    for _i in _mk_new: _i["_panel"] = "MK"
-    src += [("o", i) for i in _mk_new]
     prob_c = prob = "; ".join(probs)
     if prob: _feed_log(prob)
     if items is None and not src:
-        if not get_panels(): return
         await alert_admin("stex_down", f"❌ <b>Stex API not reachable</b>\n<code>{html.escape(prob[:250])}</code>\nCheck the Stex API key / base URL in the bot settings.")
         return
 
@@ -2584,7 +2378,6 @@ async def feed_diagnose():
             items, prob = await _feed_get(ep, urls, headers)
             if items is None: lines.append(f"{'❌'} {pname} /{urls[ep].rsplit('/', 1)[1]}: {html.escape(prob)}")
             else: lines.append(f"✅ {pname} /{urls[ep].rsplit('/', 1)[1]}: {len(items)} items, {len([i for i in items if extract_otp(_item_text(i)) != 'N/A'])} with OTP")
-    if get_mk_panel(): lines.append(html.escape(await mk_whoami_text()))
     sample = {"sid": "", "range": "22897XXX", "message": "123456 is your test code"}
     for svc, label in (("Facebook", "Facebook card"), ("WhatsApp", "WhatsApp card"), ("Telegram", "Telegram card")):
         sample["sid"] = svc
@@ -2655,15 +2448,9 @@ async def fetch_number_async(range_str):
     if not range_str:
         return None
     panels = get_panels()
-    _mk = get_mk_panel()
     pref = range_panels.get(range_str, set())
-    if _mk and ("MK" in pref or not pref): panels.append(("MK", _mk[0], _mk[1]))
     panels.sort(key=lambda p: 0 if p[0] in pref else 1)      # panel that lists this range first (stable)
     for pname, pkey, pbase in panels:
-        if pname == "MK":
-            res = await mk_getnum(range_str, pkey, pbase)
-            if res: return res
-            continue
         try:
             urls = get_api_urls(pbase)
             headers = {**get_api_headers(pkey), "Accept": "application/json"}
@@ -5106,48 +4893,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                         parse_mode="HTML", reply_markup=stex_config_keyboard())
         return
 
-    # ---- MK NETWORK panel ----
-    if text == "🧪 TEST MK" and context.user_data.get("stex_config_mode") == "main" and is_admin(uid):
-        _m = await update.message.reply_text("⏳ Testing MK (whoami, access_list, getnum)...")
-        _res = await mk_test_text()
-        try: await _m.edit_text(html.escape(_res), parse_mode="HTML")
-        except Exception: await update.message.reply_text(html.escape(_res), parse_mode="HTML")
-        return
-    if text == "🔑 SET MK KEY" and context.user_data.get("stex_config_mode") == "main" and is_admin(uid):
-        context.user_data["stex_config_mode"] = "set_mk_key"
-        cur = str(load_settings().get("mk_api_key", "") or "Not set")
-        await update.message.reply_text(f"🔑 <b>SET MK API KEY</b>\n\n<blockquote>Current: <code>{html.escape(cur[:6])}…</code></blockquote>\n\nSend new API key (the message is not kept in chat history by the bot):",
-                                        parse_mode="HTML", reply_markup=cancel_keyboard())
-        return
-    if context.user_data.get("stex_config_mode") == "set_mk_key" and is_admin(uid):
-        s = load_settings(); s["mk_api_key"] = text.strip(); save_settings(s)
-        _ranges_cache["updated_at"] = 0
-        context.user_data["stex_config_mode"] = "main"
-        try: await update.message.delete()
-        except Exception: pass
-        await update.effective_chat.send_message("✅ <b>MK API KEY UPDATED!</b>\n" + html.escape(await mk_whoami_text()),
-                                                 parse_mode="HTML", reply_markup=stex_config_keyboard())
-        return
-    if text == "🌐 SET MK URL" and context.user_data.get("stex_config_mode") == "main" and is_admin(uid):
-        context.user_data["stex_config_mode"] = "set_mk_url"
-        cur = str(load_settings().get("mk_base_url", "") or CONFIG_MK_BASE_URL)
-        await update.message.reply_text(f"🌐 <b>SET MK BASE URL</b>\n\n<blockquote>Current: <code>{html.escape(cur)}</code></blockquote>\n\nSend new base URL (v3: <code>https://mknetworkbd.com/api/v3/public</code>):",
-                                        parse_mode="HTML", reply_markup=cancel_keyboard())
-        return
-    if context.user_data.get("stex_config_mode") == "set_mk_url" and is_admin(uid):
-        s = load_settings(); s["mk_base_url"] = text.strip().rstrip("/"); save_settings(s)
-        _ranges_cache["updated_at"] = 0
-        context.user_data["stex_config_mode"] = "main"
-        await update.message.reply_text(f"✅ <b>MK BASE URL UPDATED!</b>\n<blockquote><code>{html.escape(s['mk_base_url'])}</code></blockquote>\n" + html.escape(await mk_whoami_text()),
-                                        parse_mode="HTML", reply_markup=stex_config_keyboard())
-        return
-    if text.startswith("🟣 MK PANEL") and context.user_data.get("stex_config_mode") == "main" and is_admin(uid):
-        s = load_settings(); s["mk_enabled"] = not s.get("mk_enabled", True); save_settings(s)
-        _ranges_cache["updated_at"] = 0
-        await update.message.reply_text("✅ <b>MK PANEL: " + ("ON" if s["mk_enabled"] else "OFF") + "</b>",
-                                        parse_mode="HTML", reply_markup=stex_config_keyboard())
-        return
-
     if text.startswith("🔄 AUTO ADD SERVICES") and context.user_data.get("stex_config_mode") == "main" and is_admin(uid):
         s = load_settings()
         s["auto_add_services"] = not s.get("auto_add_services", True)
@@ -5196,7 +4941,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"<blockquote>🔑 API KEY: <code>{html.escape(api_key[:30])}...</code></blockquote>\n"
             f"<blockquote>🌐 BASE URL: <code>{html.escape(base_url)}</code></blockquote>\n"
             f"<blockquote>⚡ VOLTX: <b>{'ON' if s.get('volt_enabled', True) else 'OFF'}</b>\n🔑 <code>{html.escape(str(s.get('volt_api_key', ''))[:30])}</code>\n🌐 <code>{html.escape(str(s.get('volt_base_url', '')))}</code></blockquote>\n"
-            f"<blockquote>🟣 MK: <b>{'ON' if s.get('mk_enabled', True) else 'OFF'}</b>\n🔑 <code>{html.escape(str(s.get('mk_api_key', ''))[:6])}…</code>\n🌐 <code>{html.escape(str(s.get('mk_base_url', '')))}</code></blockquote>\n"
             f"<blockquote>📋 ALLOWED SERVICES:\n{html.escape(services)}</blockquote>\n"
             f"<blockquote>🔗 OTP GROUP LINK: {html.escape(otp_link)}</blockquote>\n"
             f"<blockquote>📢 FORCE CHANNEL: {html.escape(str(force_ch))}</blockquote>\n"
