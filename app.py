@@ -418,23 +418,49 @@ def get_mk_panel():
     return key, base
 
 def mk_headers(key):
-    return {"mknetwork-key": key, "Content-Type": "application/json", "Accept": "application/json"}
+    return {"mknetwork-key": key, "Content-Type": "application/json", "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"}
+
+mk_last_error = ""
+
+def _mk_fail(where, r=None, exc=None):
+    """Remember + print why an MK call failed (shown by the TEST MK button)."""
+    global mk_last_error
+    if exc is not None:
+        msg = f"{where}: {type(exc).__name__} {str(exc)[:80]}"
+    else:
+        try:
+            j = r.json()
+            m = str(j.get("message") or (j.get("meta") or {}).get("status") or "")[:120]
+        except Exception:
+            m = str(getattr(r, "text", "") or "")[:80].replace("\n", " ")
+        msg = f"{where}: HTTP {r.status_code} {m}".strip()
+    mk_last_error = msg
+    print("MK:", msg)
 
 async def mk_getnum(range_str, key, base):
+    global mk_last_error
     try:
         r = await client_async.post(f"{base}/getnum/number", json={"range": range_str}, headers=mk_headers(key),
-                                    timeout=httpx.Timeout(15.0, connect=5.0, read=12.0))
-        if not 200 <= r.status_code < 300: return None
+                                    timeout=httpx.Timeout(15.0, connect=5.0, read=12.0), follow_redirects=True)
+        if not 200 <= r.status_code < 300:
+            _mk_fail(f"getnum {range_str}", r)
+            if r.status_code != 404:
+                await alert_admin("mk_getnum", f"⚠️ <b>MK could not give a number</b>\n<code>{html.escape(mk_last_error)}</code>\nPress 🧪 TEST MK in STEX CONFIG for details.", every=300)
+            return None
         data = r.json()
-        if str((data.get("meta") or {}).get("code", 200)) != "200": return None
+        if str((data.get("meta") or {}).get("code", 200)) != "200":
+            _mk_fail(f"getnum {range_str}", r); return None
         d = data.get("data") or {}
         num = d.get("full_number") or d.get("number")
-        if not num or d.get("request_id") is None: return None
+        if not num or d.get("request_id") is None:
+            mk_last_error = f"getnum {range_str}: unexpected response {str(data)[:120]}"; print("MK:", mk_last_error); return None
         n = normalize_number(num)
         mk_requests[n] = {"rid": d.get("request_id"), "ts": datetime.now()}
         number_panel[n] = "MK"
         return {"number": str(num), "otp_now": False, "otp": None, "sms": None, "panel": "MK"}
-    except Exception:
+    except Exception as e:
+        _mk_fail(f"getnum {range_str}", exc=e)
         return None
 
 async def mk_poll_otps():
@@ -451,7 +477,7 @@ async def mk_poll_otps():
     for i in range(0, len(rids), 100):
         try:
             r = await client_async.post(f"{base}/check/status", json={"request_ids": rids[i:i + 100]}, headers=mk_headers(key),
-                                        timeout=httpx.Timeout(10.0, connect=4.0))
+                                        timeout=httpx.Timeout(10.0, connect=4.0), follow_redirects=True)
             if r.status_code != 200: return items, bool(items)
             results = ((r.json().get("data") or {}).get("results")) or []
         except Exception:
@@ -481,7 +507,7 @@ async def mk_fetch_ranges(key, base):
     for _ in range(10):
         try:
             r = await client_async.get(f"{base}/access_list", params={"limit": 200, "offset": offset}, headers=mk_headers(key),
-                                       timeout=httpx.Timeout(8.0, connect=3.0))
+                                       timeout=httpx.Timeout(8.0, connect=3.0), follow_redirects=True)
             if r.status_code != 200: return out or None
             d = r.json().get("data") or {}
         except Exception:
@@ -495,11 +521,34 @@ async def mk_fetch_ranges(key, base):
         if not items or offset >= int((d.get("pagination") or {}).get("total") or 0): break
     return out
 
+async def mk_test_text():
+    """whoami -> access_list -> real getnum on the first good range. Says exactly which step fails and why."""
+    mk = get_mk_panel()
+    if not mk: return "❌ MK key / URL not set (or MK is OFF)."
+    key, base = mk
+    out = [await mk_whoami_text()]
+    try:
+        r = await client_async.get(f"{base}/access_list", params={"limit": 50, "offset": 0}, headers=mk_headers(key),
+                                   timeout=httpx.Timeout(10.0, connect=4.0), follow_redirects=True)
+        if r.status_code != 200:
+            _mk_fail("access_list", r); out.append("❌ " + mk_last_error); return "\n".join(out)
+        items = (r.json().get("data") or {}).get("items") or []
+    except Exception as e:
+        _mk_fail("access_list", exc=e); out.append("❌ " + mk_last_error); return "\n".join(out)
+    good = [i for i in items if str(i.get("health", "")).lower() in ("excellent", "good")] or items
+    out.append(f"📋 access_list: {len(items)} ranges ({len([i for i in items if str(i.get('health','')).lower() in ('excellent','good')])} excellent/good)")
+    if not good:
+        out.append("⚠️ MK returned no ranges for your account."); return "\n".join(out)
+    rng = str(good[0].get("range") or "")
+    res = await mk_getnum(rng, key, base)
+    out.append(f"✅ getnum {rng}: +{normalize_number(res['number'])}" if res else "❌ " + (mk_last_error or f"getnum {rng}: no number"))
+    return "\n".join(out)
+
 async def mk_whoami_text():
     mk = get_mk_panel()
     if not mk: return "❌ MK key / URL not set (or MK is OFF)."
     try:
-        r = await client_async.get(f"{mk[1]}/whoami", headers=mk_headers(mk[0]), timeout=httpx.Timeout(8.0, connect=3.0))
+        r = await client_async.get(f"{mk[1]}/whoami", headers=mk_headers(mk[0]), timeout=httpx.Timeout(8.0, connect=3.0), follow_redirects=True)
         j = r.json()
     except Exception as e:
         return f"❌ MK not reachable: {type(e).__name__}"
@@ -1578,7 +1627,8 @@ def stex_config_keyboard():
         [make_reply_btn("🔑 SET MK KEY",           emoji_id="5397916757333654639", style="success"),
          make_reply_btn("🌐 SET MK URL",           emoji_id="5253742260054409879", style="primary")],
         [make_reply_btn("🟣 MK PANEL: " + ("ON" if load_settings().get("mk_enabled", True) else "OFF"),
-                        emoji_id="5341715473882955310", style="success" if load_settings().get("mk_enabled", True) else "danger")],
+                        emoji_id="5341715473882955310", style="success" if load_settings().get("mk_enabled", True) else "danger"),
+         make_reply_btn("🧪 TEST MK", emoji_id="5341715473882955310", style="primary")],
         [make_reply_btn("🔄 AUTO ADD SERVICES: " + ("ON" if load_settings().get("auto_add_services", True) else "OFF"),
                         emoji_id="5341715473882955310", style="primary")],
         [make_reply_btn("🔙 BACK TO BOT SETTINGS", emoji_id="5267490665117275176", style="danger")]
@@ -5037,6 +5087,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # ---- MK NETWORK panel ----
+    if text == "🧪 TEST MK" and context.user_data.get("stex_config_mode") == "main" and is_admin(uid):
+        _m = await update.message.reply_text("⏳ Testing MK (whoami, access_list, getnum)...")
+        _res = await mk_test_text()
+        try: await _m.edit_text(html.escape(_res), parse_mode="HTML")
+        except Exception: await update.message.reply_text(html.escape(_res), parse_mode="HTML")
+        return
     if text == "🔑 SET MK KEY" and context.user_data.get("stex_config_mode") == "main" and is_admin(uid):
         context.user_data["stex_config_mode"] = "set_mk_key"
         cur = str(load_settings().get("mk_api_key", "") or "Not set")
