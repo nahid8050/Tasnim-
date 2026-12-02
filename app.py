@@ -440,12 +440,15 @@ def _mk_fail(where, r=None, exc=None):
 
 async def mk_getnum(range_str, key, base):
     global mk_last_error
+    range_str = str(range_str or "").strip()
+    if not range_str:
+        mk_last_error = "getnum: empty range (not sent)"; return None
     try:
         r = await client_async.post(f"{base}/getnum/number", json={"range": range_str}, headers=mk_headers(key),
                                     timeout=httpx.Timeout(15.0, connect=5.0, read=12.0), follow_redirects=True)
         if not 200 <= r.status_code < 300:
             _mk_fail(f"getnum {range_str}", r)
-            if r.status_code != 404:
+            if r.status_code not in (404, 422):
                 await alert_admin("mk_getnum", f"⚠️ <b>MK could not give a number</b>\n<code>{html.escape(mk_last_error)}</code>\nPress 🧪 TEST MK in STEX CONFIG for details.", every=300)
             return None
         data = r.json()
@@ -501,6 +504,19 @@ async def mk_poll_otps():
     if len(mk_feed_buffer) > 500: del mk_feed_buffer[:-500]
     return items, True
 
+_MK_RANGE_KEYS = ("range", "range_prefix", "prefix", "range_text", "number_range", "number_prefix", "mask", "pattern", "value", "access")
+
+def mk_item_range(it):
+    """Range string of one /access_list item. The real field name can differ from the docs, so look for it."""
+    if isinstance(it, str): return it.strip()
+    if not isinstance(it, dict): return ""
+    for k in _MK_RANGE_KEYS:
+        v = it.get(k)
+        if isinstance(v, (str, int)) and re.search(r"\d", str(v)): return str(v).strip()
+    for v in it.values():                      # last resort: any value that looks like 23276345XXX
+        if isinstance(v, (str, int)) and re.fullmatch(r"\+?\d{4,}[Xx*]*", str(v).strip()): return str(v).strip()
+    return ""
+
 async def mk_fetch_ranges(key, base):
     """/access_list -> [{'service': 'MK Network', 'range': ...}] (idle ranges skipped). None = request failed."""
     out, offset = [], 0
@@ -514,7 +530,8 @@ async def mk_fetch_ranges(key, base):
             return out or None
         items = d.get("items") or []
         for it in items:
-            rng = str(it.get("range") or "").strip()
+            rng = mk_item_range(it)
+            if not rng and it and not out: print("MK: no range field in access_list item:", str(it)[:200])
             if rng and str(it.get("health", "")).lower() != "idle":
                 out.append({"service": "MK Network", "range": rng, "country": it.get("country"), "operator": it.get("operator")})
         offset += len(items)
@@ -539,7 +556,10 @@ async def mk_test_text():
     out.append(f"📋 access_list: {len(items)} ranges ({len([i for i in items if str(i.get('health','')).lower() in ('excellent','good')])} excellent/good)")
     if not good:
         out.append("⚠️ MK returned no ranges for your account."); return "\n".join(out)
-    rng = str(good[0].get("range") or "")
+    rng = mk_item_range(good[0])
+    if not rng:
+        out.append("⚠️ Could not find the range field in an access_list item.\nKeys: " + ", ".join(map(str, good[0].keys())) + "\n" + str(good[0])[:220])
+        return "\n".join(out)
     res = await mk_getnum(rng, key, base)
     out.append(f"✅ getnum {rng}: +{normalize_number(res['number'])}" if res else "❌ " + (mk_last_error or f"getnum {rng}: no number"))
     return "\n".join(out)
@@ -2636,8 +2656,8 @@ async def fetch_number_async(range_str):
         return None
     panels = get_panels()
     _mk = get_mk_panel()
-    if _mk: panels.append(("MK", _mk[0], _mk[1]))
     pref = range_panels.get(range_str, set())
+    if _mk and ("MK" in pref or not pref): panels.append(("MK", _mk[0], _mk[1]))
     panels.sort(key=lambda p: 0 if p[0] in pref else 1)      # panel that lists this range first (stable)
     for pname, pkey, pbase in panels:
         if pname == "MK":
